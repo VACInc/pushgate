@@ -87,6 +87,36 @@
         "title": "DecisionIn",
         "type": "object"
       },
+      "DeliveryReceiptIn": {
+        "properties": {
+          "device_id": {
+            "title": "Device Id",
+            "type": "string"
+          },
+          "nonce": {
+            "maxLength": 128,
+            "minLength": 16,
+            "title": "Nonce",
+            "type": "string"
+          },
+          "signature": {
+            "title": "Signature",
+            "type": "string"
+          },
+          "timestamp": {
+            "title": "Timestamp",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "device_id",
+          "timestamp",
+          "nonce",
+          "signature"
+        ],
+        "title": "DeliveryReceiptIn",
+        "type": "object"
+      },
       "DeviceEnrollIn": {
         "properties": {
           "enrollment_token": {
@@ -1035,7 +1065,7 @@
   "info": {
     "description": "Self-hosted push MFA Admin and authentication API.",
     "title": "PushGate API",
-    "version": "1.0.2"
+    "version": "0.1.0"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -1202,6 +1232,142 @@
         "summary": "Audit Logs"
       }
     },
+    "/api/admin/auth-events": {
+      "get": {
+        "operationId": "auth_events_api_admin_auth_events_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "request_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Request Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "maximum": 500,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Auth Events"
+      }
+    },
+    "/api/admin/auth-export-receipts": {
+      "get": {
+        "operationId": "auth_export_receipts_api_admin_auth_export_receipts_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "event_id",
+            "required": true,
+            "schema": {
+              "title": "Event Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Auth Export Receipts"
+      }
+    },
     "/api/admin/auth-logs": {
       "get": {
         "operationId": "auth_logs_api_admin_auth_logs_get",
@@ -1236,6 +1402,22 @@
                 }
               ],
               "title": "System"
+            }
+          },
+          {
+            "in": "query",
+            "name": "request_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Request Id"
             }
           },
           {
@@ -1347,6 +1529,89 @@
           }
         },
         "summary": "Auth Logs"
+      }
+    },
+    "/api/admin/auth-outcomes": {
+      "get": {
+        "operationId": "auth_outcomes_api_admin_auth_outcomes_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "request_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Request Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "maximum": 500,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Auth Outcomes"
       }
     },
     "/api/admin/backup-codes/{code_id}": {
@@ -4127,6 +4392,85 @@
         "summary": "Decide"
       }
     },
+    "/api/v1/auth/requests/{request_id}/received": {
+      "post": {
+        "operationId": "delivery_received_api_v1_auth_requests__request_id__received_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "request_id",
+            "required": true,
+            "schema": {
+              "title": "Request Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeliveryReceiptIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delivery Received"
+      }
+    },
+    "/api/v1/auth/session-hint": {
+      "post": {
+        "operationId": "register_session_hint_api_v1_auth_session_hint_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Register Session Hint"
+      }
+    },
+    "/api/v1/authentik/verify": {
+      "post": {
+        "operationId": "authentik_verify_api_v1_authentik_verify_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Authentik Verify"
+      }
+    },
     "/api/v1/devices/{device_id}/enroll": {
       "post": {
         "operationId": "enroll_device_api_v1_devices__device_id__enroll_post",
@@ -4219,22 +4563,6 @@
           }
         },
         "summary": "Update Device Push Token"
-      }
-    },
-    "/api/v1/proxy/verify": {
-      "post": {
-        "operationId": "proxy_verify_api_v1_proxy_verify_post",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Successful Response"
-          }
-        },
-        "summary": "Proxy Verify"
       }
     },
     "/healthz": {

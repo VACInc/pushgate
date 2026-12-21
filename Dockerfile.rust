@@ -1,0 +1,47 @@
+FROM node:22-alpine@sha256:fe4f6d74e20370acb04ad889077d14d0f64a9c8ea6a42bc60cddf1e844699914 AS admin-web
+
+WORKDIR /admin-web
+COPY admin-web/package*.json ./
+RUN npm ci --ignore-scripts --no-audit --no-fund
+COPY admin-web ./
+RUN npm run build
+
+FROM rust:1.95.0-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1 AS compiler
+WORKDIR /app/rust
+COPY server/openapi.json /app/server/openapi.json
+COPY rust/Cargo.toml rust/Cargo.lock ./
+COPY rust/core core
+COPY rust/server server
+COPY rust/pam pam
+ARG CARGO_TARGET_DIR=/build
+ENV CARGO_BUILD_JOBS=4
+RUN cargo build --release --locked -p pushgate-server \
+    && cp "$CARGO_TARGET_DIR/release/pushgate-server" /app/pushgate-server
+
+# The sidecar and release smoke import the ORM, settings and signature helpers.
+# Keep the Python ASGI app out so a rehearsal cannot silently run that gateway.
+FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da527dda1d031ab30 AS edge
+WORKDIR /app
+COPY requirements.lock ./
+RUN pip install --no-cache-dir --require-hashes --only-binary=:all: -r requirements.lock
+COPY server/__init__.py server/
+COPY server/app/__init__.py server/app/config.py server/app/db.py server/app/models.py server/app/security.py server/app/source_names.py server/app/push_text.py server/app/
+COPY server/app/audit_migrate.py server/app/audit_proof.py server/app/audit_store.py server/app/auth_history.py server/app/
+RUN chmod 0755 server server/app && chmod 0644 server/*.py server/app/*.py
+COPY --from=compiler /app/pushgate-server /usr/local/bin/
+COPY --from=admin-web /admin-web/dist /app/admin-web
+COPY --chmod=0755 deploy/rust-entrypoint.sh /usr/local/bin/
+ENV PUSHGATE_STATIC_DIR=/app/admin-web PUSHGATE_AUDIT_REQUIRE_MIGRATION=true PYTHONDONTWRITEBYTECODE=1
+USER 65532:65532
+RUN python -c "from server.app import audit_migrate, audit_proof, audit_store, auth_history, config, db, models, security, source_names, push_text"
+EXPOSE 8000 8002
+ENTRYPOINT ["/usr/local/bin/rust-entrypoint.sh"]
+
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS standalone
+COPY --from=compiler /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=compiler /app/pushgate-server /usr/local/bin/
+COPY --from=admin-web /admin-web/dist /app/admin-web
+ENV PUSHGATE_STATIC_DIR=/app/admin-web PUSHGATE_LISTEN=0.0.0.0:8000
+USER 65532:65532
+EXPOSE 8000
+ENTRYPOINT ["/usr/local/bin/pushgate-server"]
