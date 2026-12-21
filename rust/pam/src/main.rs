@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
+mod audit;
 mod cache;
+use audit::Audit;
 mod config;
 use anyhow::{Result, ensure};
 use cache::Cache;
@@ -91,13 +93,19 @@ fn run() -> Result<i32> {
     let mut source = var("PAM_RHOST");
     let mut code = None;
     let mut pre = false;
+    let mut online_only = false;
+    let mut protected = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if matches!(arg.as_str(), "-h" | "--help") {
             println!(
-                "usage: pushgate-pam [-h] [--user USER] [--service SERVICE] [--source-ip SOURCE_IP] [--offline-code OFFLINE_CODE] [--preflight]\n\nPushGate PAM helper for pam_exec."
+                "usage: pushgate-pam [-h] [--user USER] [--service SERVICE] [--source-ip SOURCE_IP] [--offline-code OFFLINE_CODE] [--preflight] [--online-only] [--fail-closed-user USER]\n\nPushGate PAM helper for pam_exec."
             );
             return Ok(0);
+        }
+        if arg == "--online-only" {
+            online_only = true;
+            continue;
         }
         if arg == "--preflight" {
             pre = true;
@@ -112,17 +120,64 @@ fn run() -> Result<i32> {
         };
         match k {
             "--user" => user = v,
+            "--fail-closed-user" if !v.trim().is_empty() => protected.push(v),
             "--service" => service = v,
             "--source-ip" => source = Some(v),
             "--offline-code" => code = Some(v),
             _ => return Ok(2),
         }
     }
+    let mut audit = Audit {
+        user: &user,
+        service: &service,
+        rhost: source.as_deref().unwrap_or(""),
+        started: Instant::now(),
+        mode: "online",
+        reason: "started",
+        pam: var("PAM_TYPE").is_some() || var("PUSHGATE_PAM_LAUNCHER").as_deref() == Some("1"),
+    };
+    if !pre {
+        audit.log("auth_start", None);
+    }
+    online_only |= protected
+        .iter()
+        .any(|u| u.trim().to_lowercase() == user.trim().to_lowercase());
+    let result = execute(&mut audit, source.as_deref(), pre, online_only, code);
+    let outcome = match result {
+        Ok(0) => "allow",
+        Ok(1) => "deny",
+        _ => "error",
+    };
+    if audit.mode != "online" {
+        audit.log("cache_fallback", Some(outcome));
+        if audit.mode == "offline" {
+            audit.log("offline_code", Some(outcome));
+        }
+    }
+    audit.log(
+        if pre { "preflight" } else { "auth_decision" },
+        Some(outcome),
+    );
+    result
+}
+
+fn execute(
+    audit: &mut Audit<'_>,
+    source: Option<&str>,
+    pre: bool,
+    online_only: bool,
+    mut code: Option<String>,
+) -> Result<i32> {
+    let user = audit.user;
+    let service = audit.service;
     if user.is_empty() {
-        eprintln!("missing PAM user");
+        audit.reason = "missing_user";
         return Ok(1);
     }
-    let cfg = config::load(&user)?;
+    audit.reason = "invalid_config";
+    let cfg = config::load(user)?;
+    let online_only = online_only || cfg.fail_closed;
+    audit.reason = "client_init";
     let client = Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -136,6 +191,7 @@ fn run() -> Result<i32> {
         };
         let failure = match s.send(Method::POST, PREFLIGHT, serde_json::to_vec(&payload)?) {
             Ok(Some(v)) => {
+                audit.reason = "preflight_ok";
                 println!("{v}");
                 return Ok(0);
             }
@@ -148,18 +204,19 @@ fn run() -> Result<i32> {
                 None => "KeyError",
             },
         };
-        eprintln!("PushGate preflight failed: {failure}");
+        audit.reason = failure;
         return Ok(2);
     }
     let caller = rustix::process::getppid();
-    let cache = Cache::new(&cfg, &user)?;
-    if cfg.fail_closed {
+    audit.reason = "cache_read";
+    let cache = Cache::new(&cfg, user)?;
+    if online_only {
         code = None;
     } else if !cfg.pam && code.is_none() {
         code = var("PUSHGATE_OFFLINE_CODE").or_else(|| var("DUOHOME_OFFLINE_CODE"))
     }
     let mut input = String::new();
-    if !cfg.fail_closed && code.is_none() && !std::io::stdin().is_terminal() {
+    if !online_only && code.is_none() && !std::io::stdin().is_terminal() {
         std::io::stdin().take(4096).read_to_string(&mut input)?;
         if cache.check(Some(input.trim()), false)? {
             code = Some(input.trim().to_string())
@@ -167,7 +224,7 @@ fn run() -> Result<i32> {
     } else {
         cache.check(None, false)?;
     }
-    let deadline = Instant::now() + Duration::from_secs(cfg.timeout);
+    let deadline = Instant::now() + Duration::from_secs(cfg.timeout.min(50));
     let s = Session {
         cfg: &cfg,
         client,
@@ -181,18 +238,37 @@ fn run() -> Result<i32> {
             .saturating_duration_since(Instant::now())
             .as_secs_f64()
     );
+    audit.reason = "start_failed";
     let mut reply = s.send(Method::POST, START, serde_json::to_vec(&payload)?)?;
     let mut expected = None;
     loop {
+        audit.reason = "deadline";
         ensure!(Instant::now() < deadline, "deadline");
         let Some(mut d) = reply else {
-            if cfg.fail_closed {
+            if online_only {
+                audit.reason = "online_required";
                 return Ok(1);
             }
-            return Ok(i32::from(
-                !(cache.check(code.as_deref(), true)? && Instant::now() < deadline),
-            ));
+            audit.mode = "cache";
+            audit.reason = "cache_error";
+            let decision = cache.decision(code.as_deref(), true)?;
+            if decision == cache::Decision::Code
+                || (decision == cache::Decision::Deny && code.is_some())
+            {
+                audit.mode = "offline";
+            }
+            if Instant::now() >= deadline {
+                audit.reason = "deadline";
+                return Ok(1);
+            }
+            audit.reason = match decision {
+                cache::Decision::Code => "code_accepted",
+                cache::Decision::Open => "cached_open",
+                cache::Decision::Deny => "cache_denied",
+            };
+            return Ok(i32::from(decision == cache::Decision::Deny));
         };
+        audit.reason = "invalid_response";
         let id = d["id"].as_str().unwrap_or("").to_string();
         ensure!(
             !id.is_empty()
@@ -210,6 +286,7 @@ fn run() -> Result<i32> {
             ),
             "bad status"
         );
+        audit.reason = "cache_write";
         if let Err(error) = cache.accept(d["cache"].take(), code.as_deref().filter(|_| approved)) {
             // A failed disk write cannot undo a live approval. If a code was
             // supplied, losing the local spend record must deny this attempt.
@@ -217,18 +294,32 @@ fn run() -> Result<i32> {
                 return Err(error);
             }
         }
+        audit.reason = "deadline";
         ensure!(Instant::now() < deadline, "deadline");
         if approved {
+            audit.reason = "caller_exited";
             ensure!(rustix::process::getppid() == caller, "caller exited");
-            return Ok(i32::from(!s.consume(&id)?));
+            audit.reason = "consume_failed";
+            let allowed = s.consume(&id)?;
+            if allowed {
+                audit.reason = "approved";
+            }
+            return Ok(i32::from(!allowed));
         }
         if d["status"] != "pending" {
+            audit.reason = if d["status"] == "timeout" {
+                "timeout"
+            } else {
+                "denied"
+            };
             return Ok(1);
         }
         std::thread::sleep(
             Duration::from_millis(500).min(deadline.saturating_duration_since(Instant::now())),
         );
+        audit.reason = "caller_exited";
         ensure!(rustix::process::getppid() == caller, "caller exited");
+        audit.reason = "poll_failed";
         reply = s.send(Method::GET, &format!("{START}/{id}"), vec![])?;
         expected = Some(id);
     }

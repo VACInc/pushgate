@@ -87,6 +87,13 @@ fn check_root(root: &Path) -> Result<()> {
     Ok(())
 }
 
+#[derive(PartialEq, Eq)]
+pub enum Decision {
+    Deny,
+    Open,
+    Code,
+}
+
 pub struct Cache<'a> {
     cfg: &'a Config,
     user: &'a str,
@@ -179,6 +186,10 @@ impl<'a> Cache<'a> {
         self.save(&new)
     }
     pub fn check(&self, code: Option<&str>, outage: bool) -> Result<bool> {
+        Ok(self.decision(code, outage)? != Decision::Deny)
+    }
+
+    pub fn decision(&self, code: Option<&str>, outage: bool) -> Result<Decision> {
         // Snapshots are replaced atomically. Only an offline spend needs a
         // write lock. A read-only cache must still allow online approval.
         let _lock = if outage && code.is_some_and(|s| !s.is_empty()) {
@@ -188,14 +199,19 @@ impl<'a> Cache<'a> {
         };
         let mut v = self.read()?;
         if v.is_null() || (self.cfg.pam && v["binding"] != self.binding) || self.cfg.max_age == 0 {
-            return Ok(false);
+            return Ok(Decision::Deny);
         }
         let age = Utc::now() - time(&v["updated_at"])?;
         if age < chrono::Duration::seconds(-300)
             || age > chrono::Duration::seconds(self.cfg.max_age)
         {
-            return Ok(false);
+            return Ok(Decision::Deny);
         }
+        let fallback = if outage && v["fail_mode"] == "open" {
+            Decision::Open
+        } else {
+            Decision::Deny
+        };
         let mut spent = tombstones(&v)?;
         if let Some(c) = code.filter(|s| !s.is_empty()) {
             let last = if v["last_totp_counter"].is_null() {
@@ -215,7 +231,7 @@ impl<'a> Cache<'a> {
                         .iter()
                         .any(|k| equal(k, &h))
                 {
-                    return Ok(outage && v["fail_mode"] == "open");
+                    return Ok(fallback);
                 }
                 spent[h] = json!(Utc::now().to_rfc3339());
                 apply(&mut v, spent)?;
@@ -223,9 +239,9 @@ impl<'a> Cache<'a> {
             if outage {
                 self.save(&v)?
             }
-            return Ok(true);
+            return Ok(Decision::Code);
         }
-        Ok(outage && v["fail_mode"] == "open")
+        Ok(fallback)
     }
 }
 
