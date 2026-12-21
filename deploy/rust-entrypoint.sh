@@ -11,7 +11,7 @@ if [ "$#" -eq 7 ] && [ "$1" = uvicorn ] && [ "$2" = server.app.main:create_app ]
     exec /usr/local/bin/pushgate-server
 fi
 if [ "$#" -eq 5 ] && [ "$1" = python ] && [ "$2" = /opt/readyz.py ]; then
-    exec "$@"
+    exec /usr/local/bin/pushgate-server --readyz-sidecar "$3" "$4" "$5"
 fi
 echo 'Unexpected edge service command' >&2
 exit 64

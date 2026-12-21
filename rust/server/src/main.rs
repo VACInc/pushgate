@@ -291,10 +291,28 @@ async fn audit(
 #[tokio::main(worker_threads = 4)]
 async fn main() -> anyhow::Result<()> {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if let [flag, ip, ready_port, app_port] = args.as_slice()
+        && flag == "--readyz-sidecar"
+    {
+        let ip = ip
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("invalid bind ip"))?;
+        let ready_port: u16 = ready_port
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("invalid ready port"))?
+            .parse()?;
+        let app_port: u16 = app_port
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("invalid app port"))?
+            .parse()?;
+        return transport::readyz_sidecar(ip, ready_port, app_port).await;
+    }
     let backup = match args.as_slice() {
         [] => None,
         [m, b, path] if m == "--migrate" && b == "--backup" => Some(std::path::Path::new(path)),
-        _ => anyhow::bail!("usage: pushgate-server [--migrate --backup MANIFEST]"),
+        _ => anyhow::bail!(
+            "usage: pushgate-server [--migrate --backup MANIFEST | --readyz-sidecar IP READY_PORT APP_PORT]"
+        ),
     };
     let pool = transport::database(backup).await?;
     if backup.is_some() {

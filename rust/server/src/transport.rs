@@ -23,20 +23,28 @@ fn normalize_pg_url(raw: &str) -> String {
     out
 }
 
-pub async fn database(backup: Option<&std::path::Path>) -> anyhow::Result<Pool> {
+fn build_pool(
+    max_size: usize,
+    wait_timeout: Duration,
+    connect_timeout: Duration,
+    statement_timeout_ms: i64,
+    lock_timeout_ms: Option<i64>,
+) -> anyhow::Result<Pool> {
     let db = normalize_pg_url(&env("DATABASE_URL", ""));
     let mut cfg = db
         .parse::<tokio_postgres::Config>()
         .map_err(|_| anyhow::anyhow!("invalid PostgreSQL settings"))?;
     if cfg.get_options().is_none() {
-        cfg.options(format!(
-            "-c statement_timeout={} -c lock_timeout={} -c timezone=UTC",
-            num("DB_STATEMENT_TIMEOUT_MS", 15000, 0, 600000),
-            num("DB_LOCK_TIMEOUT_MS", 5000, 0, 600000)
-        ));
+        let opts = match lock_timeout_ms {
+            Some(lock_ms) => format!(
+                "-c statement_timeout={statement_timeout_ms} -c lock_timeout={lock_ms} -c timezone=UTC"
+            ),
+            None => format!("-c statement_timeout={statement_timeout_ms}"),
+        };
+        cfg.options(opts);
     }
     if cfg.get_connect_timeout().is_none() {
-        cfg.connect_timeout(Duration::from_secs(5));
+        cfg.connect_timeout(connect_timeout);
     }
     if cfg.get_keepalives_interval().is_none() {
         cfg.keepalives_interval(Duration::from_secs(3));
@@ -72,10 +80,21 @@ pub async fn database(backup: Option<&std::path::Path>) -> anyhow::Result<Pool> 
         Manager::from_config(cfg, MakeRustlsConnect::new(tls), options)
     };
     let pool = Pool::builder(mgr)
-        .max_size(16)
+        .max_size(max_size)
         .runtime(deadpool_postgres::Runtime::Tokio1)
-        .wait_timeout(Some(Duration::from_secs(10)))
+        .wait_timeout(Some(wait_timeout))
         .build()?;
+    Ok(pool)
+}
+
+pub async fn database(backup: Option<&std::path::Path>) -> anyhow::Result<Pool> {
+    let pool = build_pool(
+        16,
+        Duration::from_secs(10),
+        Duration::from_secs(5),
+        num("DB_STATEMENT_TIMEOUT_MS", 15000, 0, 600000),
+        Some(num("DB_LOCK_TIMEOUT_MS", 5000, 0, 600000)),
+    )?;
     let mut db = pool
         .get()
         .await
@@ -87,6 +106,101 @@ pub async fn database(backup: Option<&std::path::Path>) -> anyhow::Result<Pool> 
         .await
         .map_err(|_| anyhow::anyhow!("existing PushGate schema required"))?;
     Ok(pool)
+}
+
+struct ReadyzSidecar {
+    app_url: String,
+    http: reqwest::Client,
+    pool: Option<Pool>,
+    cached: tokio::sync::Mutex<Option<(std::time::Instant, bool, &'static str)>>,
+}
+
+impl ReadyzSidecar {
+    async fn check(&self) -> (bool, &'static str) {
+        let mut guard = self.cached.lock().await;
+        if let Some((at, ok, why)) = *guard
+            && at.elapsed() < Duration::from_secs(1)
+        {
+            return (ok, why);
+        }
+        let app_ok = matches!(
+            self.http.get(&self.app_url).send().await,
+            Ok(resp) if resp.status() == StatusCode::OK
+        );
+        let (ok, why) = if !app_ok {
+            (false, "app /healthz failed")
+        } else {
+            let db_ok = match &self.pool {
+                Some(pool) => {
+                    let probe = async {
+                        let client = pool.get().await.ok()?;
+                        let row = client
+                            .query_one("SELECT NOT pg_is_in_recovery()", &[])
+                            .await
+                            .ok()?;
+                        row.try_get::<_, bool>(0).ok()
+                    };
+                    matches!(
+                        tokio::time::timeout(Duration::from_millis(2500), probe).await,
+                        Ok(Some(true))
+                    )
+                }
+                None => false,
+            };
+            if db_ok {
+                (true, "ready")
+            } else {
+                (false, "database not reachable/writable")
+            }
+        };
+        *guard = Some((std::time::Instant::now(), ok, why));
+        (ok, why)
+    }
+}
+
+fn readyz_sidecar_router(state: Arc<ReadyzSidecar>) -> Router {
+    Router::new()
+        .route(
+            "/readyz",
+            get(|State(s): State<Arc<ReadyzSidecar>>| async move {
+                let (ok, why) = s.check().await;
+                let status = if ok {
+                    StatusCode::OK
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                };
+                (status, [("content-type", "text/plain")], format!("{why}\n"))
+            }),
+        )
+        .with_state(state)
+}
+
+pub async fn readyz_sidecar(ip: &str, ready_port: u16, app_port: u16) -> anyhow::Result<()> {
+    let pool = build_pool(
+        1,
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+        2000,
+        None,
+    )?;
+    let host = if ip.contains(':') && !ip.starts_with('[') {
+        format!("[{ip}]")
+    } else {
+        ip.to_owned()
+    };
+    let state = Arc::new(ReadyzSidecar {
+        app_url: format!("http://{host}:{app_port}/healthz"),
+        http: reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_millis(1500))
+            .build()?,
+        pool: Some(pool),
+        cached: tokio::sync::Mutex::new(None),
+    });
+    let listener = tokio::net::TcpListener::bind(format!("{host}:{ready_port}")).await?;
+    axum::serve(listener, readyz_sidecar_router(state)).await?;
+    Ok(())
 }
 
 // The edge checks both liveness and the ability to use a writable primary.
@@ -267,5 +381,69 @@ mod tests {
             cfg.get_tcp_user_timeout(),
             Some(&Duration::from_millis(10000))
         );
+    }
+
+    #[tokio::test]
+    async fn readyz_sidecar_reports_app_failure_and_db_failure() {
+        let app_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app_addr = app_listener.local_addr().unwrap();
+        let app_task = tokio::spawn(async move {
+            let r = Router::new().route("/healthz", get(|| async { StatusCode::OK }));
+            let _ = axum::serve(app_listener, r).await;
+        });
+
+        // 1. App healthy, no DB pool -> 503 database not reachable/writable
+        let sidecar = Arc::new(ReadyzSidecar {
+            app_url: format!("http://{app_addr}/healthz"),
+            http: reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_millis(500))
+                .build()
+                .unwrap(),
+            pool: None,
+            cached: tokio::sync::Mutex::new(None),
+        });
+        let ready_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ready_addr = ready_listener.local_addr().unwrap();
+        let ready_task = tokio::spawn(async move {
+            let _ = axum::serve(ready_listener, readyz_sidecar_router(sidecar)).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client
+            .get(format!("http://{ready_addr}/readyz"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            resp.text().await.unwrap(),
+            "database not reachable/writable\n"
+        );
+
+        let not_found = client
+            .get(format!("http://{ready_addr}/other"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+
+        ready_task.abort();
+        app_task.abort();
+
+        // 2. App down -> 503 app /healthz failed
+        let dead_sidecar = Arc::new(ReadyzSidecar {
+            app_url: "http://127.0.0.1:1/healthz".to_owned(),
+            http: reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_millis(200))
+                .build()
+                .unwrap(),
+            pool: None,
+            cached: tokio::sync::Mutex::new(None),
+        });
+        let (ok, why) = dead_sidecar.check().await;
+        assert!(!ok);
+        assert_eq!(why, "app /healthz failed");
     }
 }
