@@ -1,4 +1,5 @@
 mod deferred;
+mod group;
 use super::*;
 use tokio::time::{Instant, sleep};
 
@@ -153,6 +154,26 @@ async fn dispatch(
                     r = load(&tx, id, i).await?
                 }
             }
+            if group::active(&r) && r["status"] == "approved" {
+                let (fresh, reason) = locked(&tx, id).await?;
+                r = fresh;
+                group::current(&r)?;
+                if r["status"] == "approved" {
+                    let device = required(&r, "approved_by_device_id")?;
+                    let row = tx
+                        .query_opt(LIVE_DEVICE, &[&device, &approver(&r)])
+                        .await?
+                        .ok_or_else(deferred::refuse)?;
+                    let approved = date(&r["decided_at"])?;
+                    if reason.is_some()
+                        || row
+                            .get::<_, Option<DateTime<Utc>>>(0)
+                            .is_some_and(|t| t > approved)
+                    {
+                        return Err(deferred::refuse());
+                    }
+                }
+            }
             let v = response(&tx, i, &r, false).await?;
             tx.commit().await?;
             if expired {
@@ -181,6 +202,9 @@ async fn dispatch(
         }
         e
     })?;
+    if path == "/api/v1/auth/ssh/revoke" {
+        return Ok((StatusCode::OK, data(group::revoke(g, i, &p).await?)));
+    }
     if path == "/api/v1/auth/ssh/redeem" {
         let v = consume(g, required(&p, "id")?, i, false, Some(&p)).await?;
         return Ok((StatusCode::OK, data(v)));
@@ -444,11 +468,13 @@ async fn start(g: &App, i: &V, p: &V, pre: bool, ssh: bool) -> Result<V> {
     let (uid, aid, iid) = (text(u, "id"), text(a, "id"), text(i, "id"));
     let mut settings = policy(&tx, g, i, u).await?;
     let binding = if ssh {
-        let (binding, target) = deferred::file(&tx, i, p).await?;
-        let destination = policy(&tx, g, &target, u).await?;
-        // The phone must satisfy the stricter requirement of the two integrations.
-        if destination["require_biometric"] != false {
-            settings["require_biometric"] = json!(true);
+        let (binding, targets) = deferred::file(&tx, i, p).await?;
+        for target in targets {
+            let destination = policy(&tx, g, &target, u).await?;
+            // The phone must satisfy the stricter requirement of the two integrations.
+            if destination["require_biometric"] != false {
+                settings["require_biometric"] = json!(true);
+            }
         }
         settings["global_fail_mode"] = json!("closed");
         Some(binding)
@@ -690,7 +716,14 @@ async fn consume(g: &App, id: &str, i: &V, external: bool, proof: Option<&V>) ->
         return Err(missing());
     }
     let actor = format!("integration:{}", text(i, "client_id"));
-    if !r["consumed_at"].is_null() {
+    let grouped = group::active(&r);
+    let host = proof.map(|p| text(p, "system")).unwrap_or_default();
+    if !r["consumed_at"].is_null()
+        || (grouped
+            && r["detail"]["ssh"]["spent"]
+                .as_array()
+                .is_some_and(|s| s.iter().any(|x| x == host)))
+    {
         tx.record(id, Event::Replay).await?;
         tx.commit().await?;
     } else if matches!(text(&r, "status"), "approved" | "pending") {
@@ -733,6 +766,32 @@ async fn consume(g: &App, id: &str, i: &V, external: bool, proof: Option<&V>) ->
             tx.commit().await?;
             push::notify(g, id, 0);
         } else if r["status"] == "approved" {
+            if grouped {
+                let mut detail = r["detail"].clone();
+                detail["ssh"]["spent"]
+                    .as_array_mut()
+                    .ok_or_else(deferred::refuse)?
+                    .push(json!(host));
+                tx.execute(
+                    "update auth_requests set detail=$1 where id=$2",
+                    &[&detail, &id],
+                )
+                .await?;
+                audit(
+                    &tx,
+                    &actor,
+                    "ssh.group_use",
+                    "auth_request",
+                    Some(id),
+                    json!({"group":r["system"],"host":host,"consumed_at":now.to_rfc3339()}),
+                )
+                .await?;
+                tx.commit().await?;
+                return Ok(
+                    json!({"id":id,"allowed":true,"consumed":true,"status":"approved","consumed_at":now.to_rfc3339(),
+                     "generation":detail["ssh"]["generation"],"expires":date(&r["expires_at"])?.timestamp()}),
+                );
+            }
             tx.execute(
                 "update auth_requests set consumed_at=$1 where id=$2",
                 &[&now, &id],

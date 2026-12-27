@@ -301,3 +301,22 @@ This SSH extension is off by default. Configure `PUSHGATE_SSH_APPROVALS` only af
 The broker signs `POST /api/v1/auth/ssh` with the account, approver, system, sshd service, source, 12-hour session length, numeric lease generation and a digest of its one-use proof. The response and the signed request poll report an immutable Unix deadline 30 minutes from filing. A real device decision is mandatory. Ordinary consume and trusted-session reuse exclude these requests. Only the configured destination signs `POST /api/v1/auth/ssh/redeem` for its login, with the matching fields, request ID, proof and lease expiry measured from the decision. Both calls require nonce-bound signed responses. The native helper's online-only `--redeem-ssh` mode reads its private input from stdin. It emits a success marker only after validating consumption. A transport error, invalid response or replay denies admission.
 
 Run `rust/qa/test_deferred.py` with the disposable PostgreSQL fixture and both compiled binaries. The late case waits over one minute before approval and again before redemption.
+
+### Deferred SSH groups
+
+An optional groups map in the SSH approvals policy gives each group an ordered
+hosts list and a max_hours integer from 1 to 12. Every name needs a distinct
+target integration. The signed SSH filing uses the group name as system,
+a required plain reason, whole hours in session_ttl_seconds and a members
+map containing a different random proof digest for each configured host.
+The gateway builds the complete phone line from policy and rejects text
+that would be shortened or changed on the phone.
+
+The pending window lasts 30 minutes. Approval starts the group clock.
+Each SSHLEASE2 destination presents its own proof and the exact end time.
+The helper advertises a 12 hour capability ceiling regardless of duration.
+Every redemption locks the approval, rechecks the device, policy and
+destination, records that member as spent and writes an audit event.
+The broker polls before each command. Signed POST /api/v1/auth/ssh/revoke
+by the filing integration closes any remaining uses. Omit groups to keep
+only the original single destination behavior.

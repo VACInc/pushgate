@@ -260,6 +260,18 @@ async fn decide(g: &App, id: String, p: &V, did: &str, choice: &str, bio: bool) 
     } else {
         "denied"
     };
+    if status == "approved" && r["detail"]["ssh"]["members"].is_object() {
+        let ttl = r["detail"]["session_ttl_seconds"]
+            .as_i64()
+            .filter(|t| (1..=43200).contains(t))
+            .ok_or_else(|| err(403, "invalid_group"))?;
+        let end = now + chrono::Duration::seconds(ttl);
+        tx.execute(
+            "update auth_requests set expires_at=$1 where id=$2",
+            &[&end, &id],
+        )
+        .await?;
+    }
     tx.execute(
         "update auth_requests set status=$1,decided_at=$2,approved_by_device_id=$3 where id=$4",
         &[&status, &now, &(status != "timeout").then_some(did), &id],

@@ -398,6 +398,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/readyz", get(transport::ready))
         .route("/api/v1/auth/ssh", post(auth::signed))
         .route("/api/v1/auth/ssh/redeem", post(auth::signed))
+        .route("/api/v1/auth/ssh/revoke", post(auth::signed))
         .route("/api/v1/auth/session-hint", post(auth::signed))
         .route("/api/v1/auth/preflight", post(auth::signed))
         .route("/api/v1/auth/requests", post(auth::signed))

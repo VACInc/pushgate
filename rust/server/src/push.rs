@@ -44,6 +44,9 @@ pub fn event(g: &App, r: &V, bio: bool) -> V {
     }
     let mut d = r.clone();
     let detail = &r["detail"];
+    if let Some(obj) = d["detail"].as_object_mut() {
+        obj.remove("ssh");
+    }
     d["source_ip"] = detail.get("source_name").unwrap_or(&r["source_ip"]).clone();
     d["push_text"] = json!(g.display.line(r, text(&d, "source_ip")));
     if let Some(ttl) = hints::duration(&detail["session_ttl_seconds"]) {

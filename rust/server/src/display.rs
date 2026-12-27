@@ -151,6 +151,9 @@ impl Display {
     }
 
     pub fn line(&self, r: &V, source: &str) -> String {
+        if let Some(line) = r["detail"]["ssh"]["text"].as_str() {
+            return line.to_owned();
+        }
         let username = clean(text(r, "username"));
         let user = self
             .users
