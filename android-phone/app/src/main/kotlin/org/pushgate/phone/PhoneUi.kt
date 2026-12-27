@@ -931,7 +931,7 @@ private fun PendingScreen(modifier: Modifier, state: PhoneUiState, actions: Phon
         }
     }
     Column(modifier) {
-        // Keep this space when the queue shrinks to one, so the tap target never jumps.
+        // Keep this space when one request remains so the tap target stays put.
         Row(
             modifier = Modifier.fillMaxWidth().heightIn(min = 64.dp),
             verticalAlignment = Alignment.CenterVertically,

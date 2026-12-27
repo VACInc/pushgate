@@ -27,7 +27,7 @@ internal class PendingQueue {
         requests.values.minOfOrNull { it.remainingLifetimeMillis(now) ?: 0L }
 }
 
-/** Capture the actual rows shown at the tap. Never substitute a changed or later request. */
+/** Approve only unchanged requests shown at the tap so the batch matches what the user saw. */
 internal class ApprovalBatch(rows: List<AuthChallenge>) {
     private val remaining = ArrayDeque(rows)
 

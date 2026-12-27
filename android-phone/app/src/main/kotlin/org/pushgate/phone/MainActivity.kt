@@ -158,8 +158,8 @@ class MainActivity : ComponentActivity() {
             AuthNotificationDispatcher(this).cancel(challenge.id, binding)
             return
         }
-        // The launcher is exported. Use the body tap for navigation only, never as authority
-        // for a row's wording or biometric policy. The authenticated replay supplies the row.
+        // Because the launcher is exported, use the notification tap for navigation
+        // and the authenticated replay for the row's wording and biometric policy.
         focusId = challenge.id
     }
 

@@ -31,7 +31,7 @@ class PhonePushChannel(
         val deliverOnce: (AuthChallenge) -> Unit = { challenge ->
             val update = synchronized(seen) {
                 val previous = seen[challenge.id]
-                // Replays can tighten a request, never relax it or extend its deadline.
+                // Keep the earlier deadline and require biometrics if either copy does.
                 val updated = if (previous == null) {
                     challenge
                 } else {
