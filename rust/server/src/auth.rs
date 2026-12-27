@@ -471,7 +471,7 @@ async fn start(g: &App, i: &V, p: &V, pre: bool, ssh: bool) -> Result<V> {
         let (binding, targets) = deferred::file(&tx, i, p).await?;
         for target in targets {
             let destination = policy(&tx, g, &target, u).await?;
-            // The phone must satisfy the stricter requirement of the two integrations.
+            // The phone requires biometrics if either integration does.
             if destination["require_biometric"] != false {
                 settings["require_biometric"] = json!(true);
             }

@@ -45,8 +45,8 @@ pub(super) async fn file(tx: &Tx<'_>, i: &V, p: &V) -> Result<(V, Vec<V>)> {
         "SSH group {group} · {hours}h · {} · {reason}",
         hosts.join(", ")
     );
-    // Keep the full text visible even on previous phone builds. Refuse
-    // ambiguous whitespace and directional overrides instead of rewriting it.
+    // Reject ambiguous whitespace and directional overrides so even older
+    // phones show the full reason exactly as submitted.
     if members.len()!=hosts.len() || p.as_object().map(|o|o.len()) != Some(9)
         || reason.trim()!=reason || !reason.chars().any(char::is_alphabetic)
         || reason.contains("  ") || reason.chars().any(|c| c.is_control() || (c.is_whitespace() && c!=' ')
@@ -95,7 +95,7 @@ pub(super) async fn revoke(g: &App, i: &V, p: &V) -> Result<V> {
         return Err(refuse());
     }
     if matches!(text(&r, "status"), "approved" | "pending") && r["consumed_at"].is_null() {
-        // Closing a used grant must retain the signed approval in history.
+        // When closing a used grant, keep the signed approval in the audit history.
         if r["status"] == "approved" {
             tx.execute(
                 "update auth_requests set consumed_at=clock_timestamp() where id=$1",

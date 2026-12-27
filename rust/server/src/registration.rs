@@ -72,7 +72,7 @@ pub async fn notice(tx: &Tx<'_>, before: &V, device: &V, p: &V) -> Result<Option
     Ok(Some(Notice { event, targets }))
 }
 
-/// Alert in the background. A failed delivery never undoes the registration.
+/// Send the alert in the background so registration stands even if delivery fails.
 pub fn send(g: &App, notice: Option<Notice>) {
     let Some(Notice { event, targets }) = notice else {
         return;

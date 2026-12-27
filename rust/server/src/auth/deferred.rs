@@ -11,8 +11,8 @@ pub(super) fn hex(s: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-// Only deployment policy selects integrations. Re-read their current bindings
-// and hold them through the transaction, including on the redemption path.
+// Use the integrations selected by deployment policy and lock their current
+// bindings for each transaction, including redemption, to prevent changes mid-request.
 pub(super) async fn pair(tx: &Tx<'_>, caller: &V, p: &V, redeem: bool) -> Result<(V, V)> {
     let cfg: V = serde_json::from_str(&env("SSH_APPROVALS", "{}")).map_err(|_| refuse())?;
     let host = required(p, "system")?;
