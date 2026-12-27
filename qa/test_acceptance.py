@@ -278,7 +278,7 @@ def run_auth_thread(cfg: AuthConfig, service: str, username: str = "alice") -> t
     result: dict[str, int | None] = {"code": None}
 
     def target() -> None:
-        result["code"] = authenticate(username, pam_service=service, source_ip="10.0.0.5", system_name="labbox", cfg=cfg)
+        result["code"] = authenticate(username, pam_service=service, source_ip="192.0.2.10", system_name="labbox", cfg=cfg)
 
     thread = threading.Thread(target=target)
     thread.start()
@@ -315,7 +315,7 @@ def test_trusted_session_window_auto_approves_same_context(live_server: str, see
     thread.join(timeout=8)
     assert result["code"] == 0
 
-    assert authenticate("alice", pam_service="ssh", source_ip="10.0.0.5", system_name="labbox", offline_code="bad-code", cfg=cfg) == 1
+    assert authenticate("alice", pam_service="ssh", source_ip="192.0.2.10", system_name="labbox", offline_code="bad-code", cfg=cfg) == 1
 
     thread, result = run_auth_thread(cfg, "ssh")
     thread.join(timeout=8)
@@ -325,7 +325,7 @@ def test_trusted_session_window_auto_approves_same_context(live_server: str, see
     assert trusted
     assert trusted[0]["status"] == "approved"
     assert trusted[0]["system"] == "labbox"
-    assert trusted[0]["source_ip"] == "10.0.0.5"
+    assert trusted[0]["source_ip"] == "192.0.2.10"
 
 
 def test_trusted_session_cannot_cross_integration_boundary(live_server: str):
@@ -340,7 +340,7 @@ def test_trusted_session_cannot_cross_integration_boundary(live_server: str):
             "trusted-b", client_id="trusted-b", principal_username="trusted-boundary", fail_mode="closed"
         )
         admin.update_global_settings(trusted_session_window_seconds=60)
-        context = {"username": "trusted-boundary", "system": "same-host", "pam_service": "ssh", "source_ip": "10.0.0.9"}
+        context = {"username": "trusted-boundary", "system": "same-host", "pam_service": "ssh", "source_ip": "192.0.2.11"}
         approved = signed_auth_start(
             live_server,
             integration_a,
@@ -511,7 +511,7 @@ def test_proxy_verify_endpoint_waits_for_device_decision(live_server: str):
             "username": "proxy-user",
             "system": "proxy:paperless",
             "pam_service": "proxy",
-            "source_ip": "10.0.0.44",
+            "source_ip": "192.0.2.12",
             "geolocation": "LAN",
             "wait_seconds": 5,
         }
@@ -536,7 +536,7 @@ def test_proxy_verify_endpoint_waits_for_device_decision(live_server: str):
         assert data["status"] == "approved"
         assert data["system"] == "proxy:paperless"
         assert data["pam_service"] == "proxy"
-        assert data["source_ip"] == "10.0.0.44"
+        assert data["source_ip"] == "192.0.2.12"
         assert admin.get_integration(integration["id"])["system_type"] == "proxy"
 
         rows = admin.auth_logs(user="proxy-user", system="proxy:paperless", result="approved")
@@ -683,7 +683,7 @@ def test_push_provider_receives_fcm_device_targets(tmp_path: Path):
                 "username": "push-user",
                 "system": "geo-box",
                 "pam_service": "sudo",
-                "source_ip": "10.0.0.8",
+                "source_ip": "192.0.2.13",
                 "geolocation": "New York, US",
             },
             nonce="push-geo-nonce-1",
@@ -863,7 +863,7 @@ def test_stale_replay_nonces_are_pruned_and_fresh_replays_still_fail(tmp_path: P
             db.add(DeviceNonce(device_id=phone["id"], nonce="future-device-nonce", created_at=retained_at))
             db.commit()
 
-        payload = {"username": "nonce-user", "system": "noncebox", "pam_service": "ssh", "source_ip": "10.0.0.11"}
+        payload = {"username": "nonce-user", "system": "noncebox", "pam_service": "ssh", "source_ip": "192.0.2.14"}
         auth = signed_auth_start(base_url, integration, payload, nonce="stale-integration-nonce")
         auth.raise_for_status()
         token = signed_push_token_update(base_url, phone, "nonce-token-1", nonce="stale-device-nonce")
@@ -911,7 +911,7 @@ def test_signed_request_clock_skew_is_enforced_for_integration_and_devices(tmp_p
         phone_key, phone_public = device_keypair()
         phone = admin.create_device(user["id"], "Skew phone", "phone", public_key=phone_public)
         phone["private_key"] = phone_key
-        payload = {"username": "skew-user", "system": "skewbox", "pam_service": "ssh", "source_ip": "10.0.0.12"}
+        payload = {"username": "skew-user", "system": "skewbox", "pam_service": "ssh", "source_ip": "192.0.2.15"}
         now_ts = int(time.time())
 
         fresh_auth = signed_auth_start(base_url, integration, payload, nonce="skew-fresh-auth", timestamp=str(now_ts - 5))
@@ -997,7 +997,7 @@ def test_push_provider_retries_configured_count_without_device_response(tmp_path
                 "username": "push-retry-user",
                 "system": "retrybox",
                 "pam_service": "ssh",
-                "source_ip": "10.0.0.7",
+                "source_ip": "192.0.2.16",
             },
             nonce="push-retry-nonce-1",
         )
@@ -1030,7 +1030,7 @@ def test_duplicate_auth_start_reuses_existing_pending_request(tmp_path: Path):
             "username": "dedupe-user",
             "system": "dedupebox",
             "pam_service": "ssh",
-            "source_ip": "10.0.0.6",
+            "source_ip": "192.0.2.17",
             # A retry of one login attempt carries that attempt's own ID.
             "attempt_id": "dedupe-attempt-0001",
         }
@@ -1088,7 +1088,7 @@ def test_concurrent_auth_starts_across_workers_create_one_pending_request(tmp_pa
         _key, public_key = device_keypair()
         admin.create_device(user["id"], "Worker phone", "phone", public_key=public_key, push_token="worker-token")
         admin.global_settings()
-        payload = {"username": "dedupe-workers", "system": "worker-host", "pam_service": "ssh", "source_ip": "10.0.0.20", "attempt_id": "worker-attempt-0001"}
+        payload = {"username": "dedupe-workers", "system": "worker-host", "pam_service": "ssh", "source_ip": "192.0.2.18", "attempt_id": "worker-attempt-0001"}
         barrier = threading.Barrier(2)
 
         def start(base_url: str, nonce: str) -> httpx.Response:
@@ -1239,7 +1239,7 @@ def test_revoked_device_websocket_receives_no_future_auth_events(live_server: st
             started = signed_auth_start(
                 live_server,
                 integration,
-                {"username": "alice", "system": "labbox", "pam_service": "ssh", "source_ip": "10.0.0.5"},
+                {"username": "alice", "system": "labbox", "pam_service": "ssh", "source_ip": "192.0.2.10"},
                 nonce="revoke-event-auth",
             )
             started.raise_for_status()
@@ -1416,7 +1416,7 @@ def test_no_response_auth_request_expires_without_polling(tmp_path: Path):
                 "username": "timeout-user",
                 "system": "timeoutbox",
                 "pam_service": "ssh",
-                "source_ip": "10.0.0.9",
+                "source_ip": "192.0.2.11",
             },
             nonce="timeout-nonce-1",
         )
@@ -1930,7 +1930,7 @@ def test_admin_crud_for_groups_integrations_and_api_keys(live_server: str):
         response = signed_auth_start(
             live_server,
             policy_integration,
-            {"username": "crud-user", "system": "policybox", "pam_service": "ssh", "source_ip": "10.0.0.10"},
+            {"username": "crud-user", "system": "policybox", "pam_service": "ssh", "source_ip": "192.0.2.19"},
             nonce="policy-nonce-1",
         )
         response.raise_for_status()
@@ -1940,7 +1940,7 @@ def test_admin_crud_for_groups_integrations_and_api_keys(live_server: str):
         response = signed_auth_start(
             live_server,
             policy_integration,
-            {"username": "crud-user", "system": "policybox", "pam_service": "sudo", "source_ip": "10.0.0.10"},
+            {"username": "crud-user", "system": "policybox", "pam_service": "sudo", "source_ip": "192.0.2.19"},
             nonce="policy-nonce-2",
         )
         response.raise_for_status()
@@ -1951,7 +1951,7 @@ def test_admin_crud_for_groups_integrations_and_api_keys(live_server: str):
         response = signed_auth_start(
             live_server,
             policy_integration,
-            {"username": "crud-user", "system": "policybox", "pam_service": "login", "source_ip": "10.0.0.10"},
+            {"username": "crud-user", "system": "policybox", "pam_service": "login", "source_ip": "192.0.2.19"},
             nonce="policy-nonce-3",
         )
         response.raise_for_status()
@@ -2020,7 +2020,7 @@ def test_admin_lockout_log_filters_pagination_and_headers(live_server: str, seed
     locked = admin.lock_user(user["id"])
     assert locked["locked"] is True
 
-    assert authenticate("alice", pam_service="ssh", source_ip="10.0.0.8", system_name="labbox", cfg=cfg) == 1
+    assert authenticate("alice", pam_service="ssh", source_ip="192.0.2.13", system_name="labbox", cfg=cfg) == 1
 
     headers = {"Authorization": "Bearer test-admin-token-0123456789abcdef"}
     response = httpx.get(

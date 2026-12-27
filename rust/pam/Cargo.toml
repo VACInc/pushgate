@@ -1,0 +1,13 @@
+[package]
+name="pushgate-pam"
+version="0.1.0"
+edition="2024"
+
+[dependencies]
+anyhow.workspace=true
+chrono.workspace=true
+serde_json.workspace=true
+pushgate-core.workspace=true
+reqwest={workspace=true,features=["blocking"]}
+rustix={version="1",features=["process","system","fs"]}
+tempfile="3"
