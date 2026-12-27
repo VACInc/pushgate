@@ -60,7 +60,7 @@ class PhoneFcmBackgroundInstrumentedTest {
         val notification = waitForNotification("${PhoneKeyStore.DEFAULT_ALIAS}:$challengeId")
 
         assertEquals("PushGate", notification.extras.getString(Notification.EXTRA_TITLE))
-        assertEquals(listOf("Approve", "Deny"), notification.actions.map { it.title.toString() })
+        assertEquals(listOf("Deny", "Approve"), notification.actions.map { it.title.toString() })
         assertTrue(notification.actions.all { it.actionIntent != null })
         assertEquals(context.packageName, notification.smallIcon.resPackage)
     }
@@ -73,9 +73,9 @@ class PhoneFcmBackgroundInstrumentedTest {
         assertEquals(firstId.hashCode(), secondId.hashCode())
 
         dispatcher.show(challenge(firstId))
-        val firstApprove = waitForNotification("${PhoneKeyStore.DEFAULT_ALIAS}:$firstId").actions[0].actionIntent
+        val firstApprove = waitForNotification("${PhoneKeyStore.DEFAULT_ALIAS}:$firstId").actions[1].actionIntent
         dispatcher.show(challenge(secondId))
-        val secondApprove = waitForNotification("${PhoneKeyStore.DEFAULT_ALIAS}:$secondId").actions[0].actionIntent
+        val secondApprove = waitForNotification("${PhoneKeyStore.DEFAULT_ALIAS}:$secondId").actions[1].actionIntent
 
         assertNotEquals(firstApprove, secondApprove)
     }
@@ -86,7 +86,7 @@ class PhoneFcmBackgroundInstrumentedTest {
         val dispatcher = AuthNotificationDispatcher(context)
         dispatcher.show(challenge)
         val tag = "${PhoneKeyStore.DEFAULT_ALIAS}:${challenge.id}"
-        val deny = waitForNotification(tag).actions[1].actionIntent
+        val deny = waitForNotification(tag).actions[0].actionIntent
         EnrollmentStore.save(
             context,
             Enrollment(

@@ -25,12 +25,26 @@ class PhonePushChannel(
     private val primary: PushChannel = FcmPushChannel(enrollment.deviceId),
     private val fallback: PushChannel = RecoveringPushChannel({ WebSocketPushChannel(enrollment, privateKey) })
 ) : PushChannel {
-    private val seenChallengeIds = mutableSetOf<String>()
+    private val seen = mutableMapOf<String, AuthChallenge>()
 
     override fun start(onChallenge: (AuthChallenge) -> Unit, onError: (Throwable) -> Unit, onReady: () -> Unit) {
         val deliverOnce: (AuthChallenge) -> Unit = { challenge ->
-            val isNew = synchronized(seenChallengeIds) { seenChallengeIds.add(challenge.id) }
-            if (isNew) onChallenge(challenge)
+            val update = synchronized(seen) {
+                val previous = seen[challenge.id]
+                // Replays can tighten a request, never relax it or extend its deadline.
+                val updated = if (previous == null) {
+                    challenge
+                } else {
+                    val deadline = challenge.expiryInstant()
+                    val shorter = deadline != null && previous.expiryInstant()?.isAfter(deadline) == true
+                    previous.copy(
+                        expiresAt = if (shorter) challenge.expiresAt else previous.expiresAt,
+                        requireBiometric = previous.requireBiometric || challenge.requireBiometric
+                    ).takeUnless { it == previous }
+                }
+                updated?.also { seen[it.id] = it }
+            }
+            update?.let(onChallenge)
         }
         listOf(fallback, primary).forEach { channel ->
             runCatching { channel.start(deliverOnce, onError, onReady) }
@@ -41,7 +55,7 @@ class PhonePushChannel(
     override fun close() {
         runCatching { primary.close() }
         runCatching { fallback.close() }
-        synchronized(seenChallengeIds) { seenChallengeIds.clear() }
+        synchronized(seen) { seen.clear() }
     }
 
     private fun reportError(onError: (Throwable) -> Unit, error: Throwable) {
@@ -52,12 +66,14 @@ class PhonePushChannel(
 class WebSocketPushChannel(
     private val enrollment: Enrollment,
     private val privateKey: PrivateKey,
-    http: OkHttpClient = OkHttpClient()
+    http: OkHttpClient = OkHttpClient(),
+    private val onSnapshot: (Set<String>) -> Unit = {}
 ) : WebSocketListener(), PushChannel {
     private val http = hardenedDeviceHttpClient(http).newBuilder()
         .pingInterval(15, java.util.concurrent.TimeUnit.SECONDS).build()
     @Volatile
     private var socket: WebSocket? = null
+    private val pendingIds = mutableSetOf<String>()
     private var onChallenge: (AuthChallenge) -> Unit = {}
     private var onError: (Throwable) -> Unit = {}
     private var onReady: () -> Unit = {}
@@ -72,6 +88,7 @@ class WebSocketPushChannel(
         this.onChallenge = onChallenge
         this.onError = onError
         this.onReady = onReady
+        pendingIds.clear()
         closedByClient = false
         terminalReported = false
         socket = http.newWebSocket(Request.Builder().url(wsUrl()).build(), this)
@@ -94,11 +111,18 @@ class WebSocketPushChannel(
                 "auth_decided" -> ChallengeResolution.fromJson(message)?.let(ChallengeResolutions::publish)
                 "pending" -> {
                     val data = message.optJSONArray("data") ?: return@runCatching
-                    onReady()
                     for (index in 0 until data.length()) {
-                        AuthChallenge.fromJson(data.getJSONObject(index))
-                            .takeIf { it.isActionable() }
-                            ?.let(onChallenge)
+                        val row = AuthChallenge.fromJson(data.getJSONObject(index))
+                        if (row.isActionable()) {
+                            pendingIds.add(row.id)
+                            onChallenge(row)
+                        }
+                    }
+                    // Both servers end initial replay with a short (possibly empty) page.
+                    if (data.length() < PENDING_PAGE_SIZE) {
+                        onSnapshot(pendingIds.toSet())
+                        pendingIds.clear()
+                        onReady()
                     }
                 }
             }
@@ -160,6 +184,7 @@ class WebSocketPushChannel(
     }
 
     private companion object {
+        const val PENDING_PAGE_SIZE = 100
         const val MAX_MESSAGE_CHARACTERS = 65_536
     }
 }

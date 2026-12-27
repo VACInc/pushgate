@@ -80,7 +80,7 @@ def test_config_requires_credentials_and_valid_ranges() -> None:
 @pytest.mark.parametrize(
     "server",
     ["ftp://pushgate.example", "https://", "https://user:pw@pushgate.example", "https://pushgate.example/api",
-     "https://pushgate.example?x=1", "https://pushgate.example#f", "http://10.0.0.5", "http://pushgate.example"],
+     "https://pushgate.example?x=1", "https://pushgate.example#f", "http://192.0.2.10", "http://pushgate.example"],
 )
 def test_server_url_validation_rejects_unsafe_origins(server: str) -> None:
     with pytest.raises(ValueError):

@@ -18,6 +18,33 @@ import java.util.concurrent.TimeUnit
 
 class PhonePushChannelTest {
     @Test
+    fun pendingReplayIsReadyOnlyAfterTheLastPageHasReachedTheQueue() {
+        withServer { server ->
+            val delivered = CopyOnWriteArrayList<String>()
+            val ready = CountDownLatch(1)
+            server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    for (range in listOf(1..100, 101..101)) {
+                        val page = range.joinToString { """{"id":"r$it","expires_at":"2099-06-17T12:00:00Z"}""" }
+                        webSocket.send("""{"type":"pending","data":[$page]}""")
+                    }
+                }
+            }))
+            val channel = WebSocketPushChannel(enrollment(server), Ed25519Crypto.generateSoftwareKeyPair().private)
+            var countAtReady = -1
+            try {
+                channel.start({ delivered.add(it.id) }, { throw AssertionError(it) }) {
+                    if (countAtReady < 0) countAtReady = delivered.size
+                    ready.countDown()
+                }
+                assertTrue(ready.await(5, TimeUnit.SECONDS))
+                assertEquals(101, countAtReady)
+            } finally {
+                channel.close()
+            }
+        }
+    }
+    @Test
     fun fcmEntrypointParsesWrappedAndRawChallengePayloads() {
         val wrapped = FcmPushEntrypoint.challengeFromData(
             mapOf(
@@ -310,6 +337,10 @@ class PhonePushChannelTest {
         channel.start(onChallenge = delivered::add, onError = { throw AssertionError(it) })
         fallback.emit(challenge)
         assertEquals(listOf("labbox", "labbox"), delivered.map { it.system })
+        primary.emit(challenge.copy(requireBiometric = true))
+        fallback.emit(challenge.copy(expiresAt = "2026-06-17T11:59:59Z"))
+        assertTrue(delivered.last().requireBiometric)
+        assertEquals("2026-06-17T11:59:59Z", delivered.last().expiresAt)
         channel.close()
     }
 

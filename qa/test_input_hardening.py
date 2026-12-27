@@ -47,7 +47,7 @@ def detail_code(response) -> str:
         ("source_ip", "a" * 65, "invalid_source_ip"),
         ("source_ip", 12345, "invalid_source_ip"),
         ("source_ip", {"nested": "x"}, "invalid_source_ip"),
-        ("source_ip", "10.0.0.1\x00", "invalid_source_ip"),
+        ("source_ip", "192.0.2.21\x00", "invalid_source_ip"),
         ("pam_service", "s" * 65, "invalid_pam_service"),
         ("pam_service", ["ssh"], "invalid_pam_service"),
         ("system", "h" * 129, "invalid_system"),
@@ -197,7 +197,7 @@ def test_postgres_long_source_is_422_not_500(postgres_url) -> None:
         assert response.status_code == 422, response.text
         assert detail_code(response) == "invalid_request_data"
         # The server keeps working afterwards.
-        response = start_auth(client, integration, "pg-user", "pg-nonce-3", source_ip="10.0.0.9")
+        response = start_auth(client, integration, "pg-user", "pg-nonce-3", source_ip="192.0.2.11")
         assert response.status_code == 201, response.text
 
 

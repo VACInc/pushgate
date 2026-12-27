@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -68,7 +69,6 @@ import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
@@ -115,7 +115,6 @@ import kotlinx.coroutines.launch
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
-import kotlin.math.roundToInt
 
 enum class DecisionFeedbackKind {
     Approved,
@@ -145,12 +144,14 @@ internal data class PhoneUiState(
     val serverUrl: String,
     val enrollmentPayload: String,
     val statusMessage: String,
-    val challenge: AuthChallenge?,
+    val pending: List<AuthChallenge>,
     val isEnrolling: Boolean,
     val isListening: Boolean,
     val isDeciding: Boolean,
     val decisionFeedback: DecisionFeedback?,
-    val panels: PhonePanels = PhonePanels()
+    val panels: PhonePanels = PhonePanels(),
+    val batching: Boolean = false,
+    val focusId: String? = null
 )
 
 internal class PhoneUiActions(
@@ -162,8 +163,11 @@ internal class PhoneUiActions(
     val onRestartConnection: () -> Unit,
     val onReenroll: () -> Unit,
     val onClearEnrollment: () -> Unit,
-    val onApprove: () -> Unit,
-    val onDeny: () -> Unit,
+    val onApprove: (AuthChallenge) -> Unit,
+    val onDeny: (AuthChallenge) -> Unit,
+    val onApproveAll: (List<AuthChallenge>) -> Unit,
+    val onStopBatch: () -> Unit,
+    val onFocused: () -> Unit,
     val onNavigate: (PhoneScreen) -> Unit,
     val onDebugLoggingChange: (Boolean) -> Unit,
     val onRetentionChange: (Int) -> Unit,
@@ -261,7 +265,7 @@ internal fun PushGatePhoneApp(state: PhoneUiState, actions: PhoneUiActions) {
                     topBar = {
                         PhoneTopBar(
                             subtitle = when {
-                                screen == PhoneScreen.Home && state.challenge != null -> "Approval request"
+                                screen == PhoneScreen.Home && state.pending.isNotEmpty() -> "Approval requests"
                                 else -> menuLabel(screen)
                             },
                             onOpenMenu = { scope.launch { drawerState.open() } }
@@ -289,15 +293,8 @@ internal fun PushGatePhoneApp(state: PhoneUiState, actions: PhoneUiActions) {
 
                         PhoneScreen.History -> HistoryScreen(modifier = modifier, entries = state.panels.history)
 
-                        PhoneScreen.Home -> if (state.challenge != null) {
-                            ChallengeScreen(
-                                modifier = modifier,
-                                challenge = state.challenge,
-                                isDeciding = state.isDeciding,
-                                statusMessage = state.statusMessage,
-                                onApprove = actions.onApprove,
-                                onDeny = actions.onDeny
-                            )
+                        PhoneScreen.Home -> if (state.pending.isNotEmpty()) {
+                            PendingScreen(modifier, state, actions)
                         } else {
                             HomeScreen(modifier = modifier, state = state)
                         }
@@ -924,62 +921,126 @@ private fun ProtectedCard(state: PhoneUiState) {
 }
 
 @Composable
-private fun ChallengeScreen(
-    modifier: Modifier,
+private fun PendingScreen(modifier: Modifier, state: PhoneUiState, actions: PhoneUiActions) {
+    val list = rememberLazyListState()
+    val focusIndex = state.pending.indexOfFirst { it.id == state.focusId }
+    LaunchedEffect(state.focusId, focusIndex) {
+        if (focusIndex >= 0) {
+            list.scrollToItem(focusIndex)
+            actions.onFocused()
+        }
+    }
+    Column(modifier) {
+        // Keep this space when the queue shrinks to one, so the tap target never jumps.
+        Row(
+            modifier = Modifier.fillMaxWidth().heightIn(min = 64.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text("${state.pending.size} pending", style = MaterialTheme.typography.titleMedium)
+            if (state.batching) {
+                OutlinedButton(onClick = actions.onStopBatch) { Text("Stop") }
+            } else if (state.pending.size > 1) {
+                OutlinedButton(
+                    onClick = { actions.onApproveAll(state.pending) },
+                    enabled = !state.isDeciding,
+                    modifier = Modifier.testTag("approve_all")
+                ) { Text("Approve all") }
+            }
+        }
+        LazyColumn(
+            state = list,
+            modifier = Modifier.weight(1f).testTag("pending_list"),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = PaddingValues(bottom = 16.dp)
+        ) {
+            items(state.pending, key = { it.id }) { row ->
+                ChallengeCard(row, state.isDeciding, { actions.onApprove(row) }, { actions.onDeny(row) })
+            }
+        }
+        StatusLine(if (state.isDeciding) "Sending decision..." else state.statusMessage)
+    }
+}
+
+@Composable
+private fun ChallengeCard(
     challenge: AuthChallenge,
     isDeciding: Boolean,
-    statusMessage: String,
     onApprove: () -> Unit,
     onDeny: () -> Unit
 ) {
+    var expanded by remember(challenge.id) { mutableStateOf(false) }
     val countdown = rememberCountdown(challenge)
     val isActionable = countdown.remainingSeconds?.let { it > 0 } == true
-    Column(
-        modifier = modifier
-            .verticalScroll(rememberScrollState())
-            .padding(bottom = 28.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+    Card(
+        modifier = Modifier.fillMaxWidth().testTag("challenge_card"),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.28f))
     ) {
-        Card(
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("challenge_card"),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            shape = RoundedCornerShape(8.dp),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.28f))
-        ) {
-            Column(
-                modifier = Modifier.padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(18.dp)
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth().clickable(
+                    onClickLabel = if (expanded) "Hide details" else "Show details"
+                ) { expanded = !expanded },
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    // The server's line, exactly as the notification showed it.
+                Column(Modifier.weight(1f)) {
                     Text(
                         text = notificationText(challenge),
-                        style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 4,
+                        style = MaterialTheme.typography.titleMedium,
+                        minLines = 2,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("challenge_headline")
+                        modifier = Modifier.testTag("challenge_headline")
                     )
-                    Spacer(Modifier.width(12.dp))
-                    CountdownRing(countdown)
+                    Text(
+                        if (expanded) "Hide details" else "Show details",
+                        color = MaterialTheme.colorScheme.primary,
+                        style = MaterialTheme.typography.labelMedium
+                    )
                 }
-                LinearProgressIndicator(
-                    progress = { countdown.progress },
+                Spacer(Modifier.width(8.dp))
+                CountdownRing(countdown)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Button(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .height(6.dp)
-                        .clip(RoundedCornerShape(8.dp)),
-                    color = if (countdown.remainingSeconds == 0) DenyRed else MaterialTheme.colorScheme.primary,
-                    trackColor = MaterialTheme.colorScheme.surfaceVariant
-                )
+                        .weight(1f)
+                        .height(52.dp)
+                        .testTag("deny_button")
+                        .semantics { contentDescription = "Deny PushGate request" },
+                    onClick = onDeny,
+                    enabled = !isDeciding && isActionable,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = DenyRed,
+                        contentColor = Color(0xFF3A0712)
+                    )
+                ) {
+                    Icon(Icons.Rounded.Close, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Deny", fontWeight = FontWeight.Bold)
+                }
+                Button(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(52.dp)
+                        .testTag("approve_button")
+                        .semantics { contentDescription = "Approve PushGate request" },
+                    onClick = onApprove,
+                    enabled = !isDeciding && isActionable,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ApproveGreen,
+                        contentColor = Color(0xFF042315)
+                    )
+                ) {
+                    Icon(Icons.Rounded.CheckCircle, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Approve", fontWeight = FontWeight.Bold)
+                }
+            }
+            if (expanded) {
+                Text(notificationText(challenge), style = MaterialTheme.typography.bodyLarge)
                 InfoRow(Icons.Rounded.Computer, "System / host", safeDisplayText(challenge.system), monospace = true)
                 InfoRow(Icons.Rounded.Person, "User", safeDisplayText(challenge.username))
                 InfoRow(Icons.Rounded.Terminal, "Service", safeDisplayText(challenge.pamService), monospace = true)
@@ -987,49 +1048,6 @@ private fun ChallengeScreen(
                 InfoRow(Icons.Rounded.Schedule, "Request time", compactTime(challenge.requestedAt))
             }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Button(
-                modifier = Modifier
-                    .weight(1f)
-                    .height(64.dp)
-                    .testTag("deny_button")
-                    .semantics { contentDescription = "Deny PushGate request" },
-                onClick = onDeny,
-                enabled = !isDeciding && isActionable,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = DenyRed,
-                    contentColor = Color(0xFF3A0712)
-                )
-            ) {
-                Icon(Icons.Rounded.Close, contentDescription = null)
-                Spacer(Modifier.width(8.dp))
-                Text("Deny", fontWeight = FontWeight.Bold)
-            }
-            Button(
-                modifier = Modifier
-                    .weight(1f)
-                    .height(64.dp)
-                    .testTag("approve_button")
-                    .semantics { contentDescription = "Approve PushGate request" },
-                onClick = onApprove,
-                enabled = !isDeciding && isActionable,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = ApproveGreen,
-                    contentColor = Color(0xFF042315)
-                )
-            ) {
-                Icon(Icons.Rounded.CheckCircle, contentDescription = null)
-                Spacer(Modifier.width(8.dp))
-                Text("Approve", fontWeight = FontWeight.Bold)
-            }
-        }
-        StatusLine(
-            when {
-                isDeciding -> "Sending decision..."
-                !isActionable -> "Request expired"
-                else -> statusMessage
-            }
-        )
     }
 }
 
@@ -1038,7 +1056,7 @@ private fun CountdownRing(countdown: CountdownUi) {
     val animatedProgress by animateFloatAsState(targetValue = countdown.progress, label = "challengeCountdown")
     Box(
         modifier = Modifier
-            .size(78.dp)
+            .size(56.dp)
             .semantics { contentDescription = "Expires in ${countdown.label}" },
         contentAlignment = Alignment.Center
     ) {
@@ -1047,7 +1065,7 @@ private fun CountdownRing(countdown: CountdownUi) {
             modifier = Modifier.fillMaxSize(),
             color = if (countdown.remainingSeconds == 0) DenyRed else MaterialTheme.colorScheme.primary,
             trackColor = MaterialTheme.colorScheme.surfaceVariant,
-            strokeWidth = 6.dp
+            strokeWidth = 4.dp
         )
         Text(
             text = countdown.label,
@@ -1168,7 +1186,7 @@ private fun countdownUi(challenge: AuthChallenge, nowMillis: Long): CountdownUi 
     val requested = parseInstantMillis(challenge.requestedAt)
     val total = ((requested ?: nowMillis).let { (expires - it).coerceAtLeast(1L) }).toFloat()
     val remainingMillis = (expires - nowMillis).coerceAtLeast(0L)
-    val remainingSeconds = (remainingMillis / 1000f).roundToInt()
+    val remainingSeconds = ((remainingMillis + 999) / 1000).toInt()
     val label = if (remainingSeconds > 99) "${remainingSeconds / 60}m" else "${remainingSeconds}s"
     return CountdownUi(
         label = label,

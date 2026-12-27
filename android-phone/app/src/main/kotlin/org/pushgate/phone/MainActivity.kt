@@ -1,6 +1,8 @@
 package org.pushgate.phone
 
 import android.Manifest
+import android.app.KeyguardManager
+import android.os.CancellationSignal
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -30,11 +32,18 @@ class MainActivity : ComponentActivity() {
     private var wearRelay: PhoneWearRelay? = null
     private var enrollment: Enrollment? = null
     private var privateKey: PrivateKey? = null
-    private var currentChallenge: AuthChallenge? = null
+    private var queue = PendingQueue()
+    private var queueBinding: NotificationEnrollmentBinding? = null
+    private var pending by mutableStateOf(emptyList<AuthChallenge>())
+    private var batch by mutableStateOf<ApprovalBatch?>(null)
+    private var focusId by mutableStateOf<String?>(null)
+    private var foreground = false
+    private var refreshOnResume = false
+    private var approvalSignal: CancellationSignal? = null
     private val expiryHandler = Handler(Looper.getMainLooper())
-    private var expiryTimer: Runnable? = null
+    private val expireRows = Runnable { pruneQueue() }
     private var resolutionSubscription: Closeable? = null
-    private var decidingChallengeId: String? = null
+    private var decidingChallengeId by mutableStateOf<String?>(null)
     private var enrollmentAttemptAlias: String? = null
     private var enrollmentCall: Call? = null
 
@@ -43,10 +52,8 @@ class MainActivity : ComponentActivity() {
     private var serverUrl by mutableStateOf("")
     private var enrollmentPayload by mutableStateOf("")
     private var statusMessage by mutableStateOf("")
-    private var challengeState by mutableStateOf<AuthChallenge?>(null)
     private var isEnrolling by mutableStateOf(false)
     private var isListening by mutableStateOf(false)
-    private var isDeciding by mutableStateOf(false)
     private var decisionFeedback by mutableStateOf<DecisionFeedback?>(null)
     private var panels by mutableStateOf(PhonePanels())
     /** When the app screen was last left; a blocking stop after this is reported once on return. */
@@ -98,10 +105,12 @@ class MainActivity : ComponentActivity() {
                     serverUrl = serverUrl,
                     enrollmentPayload = enrollmentPayload,
                     statusMessage = statusMessage,
-                    challenge = challengeState,
+                    pending = pending,
+                    batching = batch != null,
+                    focusId = focusId,
                     isEnrolling = isEnrolling,
                     isListening = isListening,
-                    isDeciding = isDeciding,
+                    isDeciding = decidingChallengeId != null,
                     decisionFeedback = decisionFeedback,
                     panels = panels
                 ),
@@ -114,8 +123,11 @@ class MainActivity : ComponentActivity() {
                     onRestartConnection = ::restartConnection,
                     onReenroll = { navigate(PhoneScreen.Enrollment) },
                     onClearEnrollment = ::clearEnrollment,
-                    onApprove = ::approveCurrentChallenge,
-                    onDeny = ::denyCurrentChallenge,
+                    onApprove = { decide(it, Decision.Approve) },
+                    onDeny = { decide(it, Decision.Deny) },
+                    onApproveAll = ::approveAll,
+                    onStopBatch = ::stopBatch,
+                    onFocused = { focusId = null },
                     onNavigate = ::navigate,
                     onDebugLoggingChange = ::setDebugLogging,
                     onRetentionChange = ::setLogRetention,
@@ -146,7 +158,9 @@ class MainActivity : ComponentActivity() {
             AuthNotificationDispatcher(this).cancel(challenge.id, binding)
             return
         }
-        if (currentChallenge?.id != challenge.id) renderChallenge(challenge)
+        // The launcher is exported. Use the body tap for navigation only, never as authority
+        // for a row's wording or biometric policy. The authenticated replay supplies the row.
+        focusId = challenge.id
     }
 
     override fun onStart() {
@@ -156,8 +170,20 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        dropSettledCard()
+        foreground = true
+        pruneQueue()
+        if (refreshOnResume) {
+            refreshOnResume = false
+            enrollment?.let { startListeners(it, EnrollmentStore.loadPending(this)?.signingKeyAlias) }
+        }
         refreshPanels()
+    }
+
+    override fun onPause() {
+        foreground = false
+        refreshOnResume = true
+        stopBatch()
+        super.onPause()
     }
 
     override fun onStop() {
@@ -168,6 +194,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun navigate(target: PhoneScreen) {
+        if (target != PhoneScreen.Home) stopBatch()
         screen = target
         refreshPanels()
     }
@@ -253,23 +280,6 @@ class MainActivity : ComponentActivity() {
 
     private fun uiPrefs() = getSharedPreferences(UI_PREFS, MODE_PRIVATE)
 
-    /**
-     * The card can outlive its request while the app is in the background: a notification or
-     * watch tap settles it elsewhere and the `auth_decided` event may never reach this screen.
-     */
-    private fun dropSettledCard(): Boolean {
-        val challenge = currentChallenge ?: return false
-        if (decidingChallengeId == challenge.id) return false
-        if (!SettledRequestStore.contains(this, challenge.id)) return false
-        expiryTimer?.let(expiryHandler::removeCallbacks)
-        currentChallenge = null
-        challengeState = null
-        isDeciding = false
-        decidingChallengeId = null
-        status("Request already decided")
-        return true
-    }
-
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         val result = IntentIntegrator.parseActivityResult(requestCode, resultCode, data)
         if (result != null) {
@@ -295,13 +305,6 @@ class MainActivity : ComponentActivity() {
         resolutionSubscription = null
         expiryHandler.removeCallbacksAndMessages(null)
         super.onDestroy()
-    }
-
-    override fun onRestart() {
-        super.onRestart()
-        enrollment?.let { stored ->
-            startListeners(stored, EnrollmentStore.loadPending(this)?.signingKeyAlias)
-        }
     }
 
     private fun scanEnrollmentQr() {
@@ -484,6 +487,12 @@ class MainActivity : ComponentActivity() {
         listenerGeneration += 1
         val generation = listenerGeneration
         isListening = false
+        val binding = AuthNotificationDispatcher.currentBinding(this)
+        if (binding != queueBinding) {
+            clearQueue()
+            queueBinding = binding
+        }
+        privateKey = null
         val key = PhoneKeyStore.privateKeyOrNull(this, signingKeyAlias) ?: run {
             status("Missing signing key; clear enrollment and enroll again")
             return
@@ -514,7 +523,20 @@ class MainActivity : ComponentActivity() {
         }
 
         pushChannel = runCatching {
-            PhonePushChannel(activeEnrollment, key).also { channel ->
+            val fallback = RecoveringPushChannel({
+                // Capture membership on the UI thread before this connection delivers any pages.
+                var previous = emptySet<String>()
+                runOnUiThread { previous = queue.ids() }
+                WebSocketPushChannel(activeEnrollment, key, onSnapshot = { ids ->
+                    runOnUiThread {
+                        if (isDestroyed || generation != listenerGeneration) return@runOnUiThread
+                        queue.missing(previous, ids).forEach { id ->
+                            applyResolution(ChallengeResolution(id, "settled"))
+                        }
+                    }
+                })
+            })
+            PhonePushChannel(activeEnrollment, key, fallback = fallback).also { channel ->
                 channel.start(
                     onChallenge = { challenge ->
                         runOnUiThread {
@@ -523,8 +545,10 @@ class MainActivity : ComponentActivity() {
                             if (SettledRequestStore.contains(this, challenge.id)) return@runOnUiThread
                             DebugLog.log(this, "connection", "Request received over the live connection: ${safeDisplayText(challenge.system)} (request ${challenge.id.take(8)}…)")
                             wearRelay?.relayChallenge(challenge)
-                            currentChallenge = challenge
-                            renderChallenge(challenge)
+                            queue.offer(challenge)
+                            updateQueue()
+                            decisionFeedback = null
+                            status("Push challenge received")
                             AuthNotificationDispatcher(this).showDelivered(challenge)
                             refreshPanels()
                         }
@@ -665,12 +689,10 @@ class MainActivity : ComponentActivity() {
         enrollment = null
         enrollmentState = null
         privateKey = null
-        currentChallenge = null
-        decidingChallengeId = null
-        challengeState = null
+        clearQueue()
+        queueBinding = null
         decisionFeedback = null
         isListening = false
-        isDeciding = false
         val cleanupFinished = resumeInterruptedEnrollmentClear()
         screen = PhoneScreen.Enrollment
         refreshPanels()
@@ -683,50 +705,42 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    private fun renderChallenge(challenge: AuthChallenge) {
-        if (!challenge.isActionable()) {
-            AuthNotificationDispatcher(this).cancel(challenge.id)
-            status("Expired request ignored")
-            return
-        }
-        currentChallenge = challenge
-        challengeState = challenge
-        decisionFeedback = null
-        isDeciding = decidingChallengeId == challenge.id
-        status("Push challenge received")
-        scheduleLocalExpiry(challenge)
+    private fun clearQueue() {
+        stopBatch()
+        approvalSignal?.cancel()
+        approvalSignal = null
+        decidingChallengeId = null
+        focusId = null
+        queue = PendingQueue()
+        updateQueue()
     }
 
-    /** The card must clear by itself when the countdown ends, not wait for a tap on a disabled button. */
-    private fun scheduleLocalExpiry(challenge: AuthChallenge) {
-        expiryTimer?.let(expiryHandler::removeCallbacks)
-        val remaining = challenge.remainingLifetimeMillis() ?: return
-        val timer = Runnable {
-            if (currentChallenge?.id == challenge.id && !challenge.isActionable()) expireCurrentChallenge(challenge)
-        }
-        expiryTimer = timer
-        expiryHandler.postDelayed(timer, remaining + 250L)
+    private fun updateQueue() {
+        pending = queue.rows
+        expiryHandler.removeCallbacks(expireRows)
+        queue.nextExpiryMillis()?.let { expiryHandler.postDelayed(expireRows, it) }
     }
 
-    /** Another surface (notification, watch, other device) or the server settled this request. */
+    private fun pruneQueue() {
+        queue.expired().forEach { applyResolution(ChallengeResolution(it, "timeout")) }
+        queue.ids().filter { SettledRequestStore.contains(this, it) }.forEach {
+            queue.remove(it)
+            AuthNotificationDispatcher(this).cancel(it)
+        }
+        updateQueue()
+    }
+
     private fun applyResolution(resolution: ChallengeResolution) {
         AuthNotificationDispatcher(this).cancel(resolution.id)
         PendingDenialScheduler.discard(this, resolution.id)
         RequestHistoryStore.resolve(this, resolution.id, resolution.status, decidedHere = resolution.decidedHere)
-        DebugLog.log(this, "decision", "Request ${resolution.id.take(8)}… settled: ${resolution.status}" + if (resolution.decidedHere) " (on this phone)" else "")
-        refreshPanels()
+        DebugLog.log(this, "decision", "Request ${resolution.id.take(8)}… settled: ${resolution.status}")
         wearRelay?.relayResolution(resolution)
-        val challenge = currentChallenge ?: return
-        if (challenge.id != resolution.id) return
-        if (decidingChallengeId == challenge.id) {
-            // Our own decision is in flight; finishDecision reports its result.
-            return
-        }
-        expiryTimer?.let(expiryHandler::removeCallbacks)
-        currentChallenge = null
-        challengeState = null
-        isDeciding = false
-        decidingChallengeId = null
+        refreshPanels()
+        val challenge = queue.remove(resolution.id) ?: return
+        if (decidingChallengeId == challenge.id && challenge.requireBiometric) approvalSignal?.cancel()
+        if (focusId == resolution.id) focusId = null
+        updateQueue()
         decisionFeedback = when (resolution.status) {
             "approved" -> DecisionFeedback(DecisionFeedbackKind.Approved, notificationText(challenge))
             "denied" -> DecisionFeedback(DecisionFeedbackKind.Denied, notificationText(challenge))
@@ -742,101 +756,80 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    private fun approveCurrentChallenge() {
-        val challenge = currentChallenge ?: return
-        if (!challenge.isActionable()) {
-            expireCurrentChallenge(challenge)
-            return
-        }
-        val activeEnrollment = enrollment ?: return
-        val key = privateKey ?: return
-        val binding = AuthNotificationDispatcher.currentBinding(this) ?: return
-        if (dropSettledCard()) return
-        if (!DecisionClaimStore.tryClaim(this, challenge, binding, Decision.Approve)) {
-            status("A decision for this request is already in progress")
+    private fun approveAll(shown: List<AuthChallenge>) {
+        if (batch != null || decidingChallengeId != null || !canApprove()) return
+        batch = ApprovalBatch(shown)
+        advanceBatch()
+    }
+
+    private fun advanceBatch() {
+        val next = batch?.next(queue)
+        if (next == null) batch = null else decide(next, Decision.Approve)
+    }
+
+    private fun stopBatch() {
+        if (batch == null) return
+        batch = null
+        approvalSignal?.cancel()
+        status("Stopped. Unsent requests are still pending.")
+    }
+
+    private fun canApprove() = foreground && screen == PhoneScreen.Home && !isFinishing &&
+        !getSystemService(KeyguardManager::class.java).isDeviceLocked
+
+    private fun decide(challenge: AuthChallenge, decision: Decision) {
+        if (decidingChallengeId != null) return
+        val active = enrollment
+        val key = privateKey
+        val binding = queueBinding
+        if (active == null || key == null || binding == null || queue[challenge.id] != challenge ||
+            !canApprove() || !DecisionClaimStore.tryClaim(this, challenge, binding, decision)
+        ) {
+            stopBatch()
+            pruneQueue()
+            status("Request unavailable or already in progress")
             return
         }
         decidingChallengeId = challenge.id
-        isDeciding = true
-        status("Approving request")
-        approvalFlow.approve(this, activeEnrollment, challenge, key) { result ->
-            runOnUiThread { finishDecision(challenge, binding, Decision.Approve, result, "approved") }
-        }
-    }
-
-    private fun denyCurrentChallenge() {
-        val challenge = currentChallenge ?: return
-        if (!challenge.isActionable()) {
-            expireCurrentChallenge(challenge)
-            return
-        }
-        val activeEnrollment = enrollment ?: return
-        val key = privateKey ?: return
-        val binding = AuthNotificationDispatcher.currentBinding(this) ?: return
-        if (dropSettledCard()) return
-        if (!DecisionClaimStore.tryClaim(this, challenge, binding, Decision.Deny)) {
-            status("A decision for this request is already in progress")
-            return
-        }
-        decidingChallengeId = challenge.id
-        isDeciding = true
-        status("Denying request")
-        approvalFlow.deny(activeEnrollment, challenge, key) { result ->
-            runOnUiThread { finishDecision(challenge, binding, Decision.Deny, result, "denied") }
-        }
-    }
-
-    private fun finishDecision(
-        challenge: AuthChallenge,
-        binding: NotificationEnrollmentBinding,
-        decision: Decision,
-        result: Result<String>,
-        action: String
-    ) {
-        val isCurrentChallenge = shouldApplyPhoneDecisionResult(currentChallenge?.id, challenge.id)
-        if (decidingChallengeId == challenge.id) {
-            decidingChallengeId = null
-            isDeciding = false
-        }
-        result
-            .onSuccess {
-                SettledRequestStore.mark(this, challenge.id)
-                RequestHistoryStore.resolve(this, challenge.id, action, decidedHere = true)
-                DebugLog.log(this, "decision", "${decision.wireValue} sent from the app for request ${challenge.id.take(8)}… and accepted")
-                refreshPanels()
-                AuthNotificationDispatcher(this).cancel(challenge.id)
-                if (!isCurrentChallenge) return@onSuccess
-                currentChallenge = null
-                challengeState = null
-                decisionFeedback = DecisionFeedback(
-                    kind = if (action == "approved") DecisionFeedbackKind.Approved else DecisionFeedbackKind.Denied,
-                    text = notificationText(challenge)
-                )
-                status("Request $action")
-            }
-            .onFailure {
-                DecisionClaimStore.release(this, challenge.id, binding, decision)
-                DebugLog.error(this, "decision", "${decision.wireValue} from the app failed", it)
-                if (!isCurrentChallenge) return@onFailure
-                if (it is DecisionResponseException && it.receivedStatus.isNotBlank()) {
-                    applyResolution(ChallengeResolution(challenge.id, it.receivedStatus))
-                } else if (it is SecurityException && !challenge.isActionable()) {
-                    expireCurrentChallenge(challenge)
-                } else {
-                    statusError("Decision failed. Check your connection and try again.", it)
+        val owner = queue
+        val finish: (Result<String>) -> Unit = { result ->
+            runOnUiThread {
+                if (result.isFailure) DecisionClaimStore.release(this, challenge.id, binding, decision)
+                if (binding == AuthNotificationDispatcher.currentBinding(this)) {
+                    if (result.isSuccess) {
+                        AuthNotificationDispatcher(this).cancel(challenge.id, binding)
+                        ChallengeResolutions.settledHere(this, challenge.id, decision)
+                    } else {
+                        (result.exceptionOrNull() as? DecisionResponseException)?.receivedStatus
+                            ?.takeIf { it.isNotBlank() && it != "pending" }
+                            ?.let { ChallengeResolutions.publish(ChallengeResolution(challenge.id, it)) }
+                    }
+                }
+                if (isDestroyed || owner !== queue ||
+                    !shouldApplyPhoneDecisionResult(decidingChallengeId, challenge.id)
+                ) return@runOnUiThread
+                approvalSignal = null
+                decidingChallengeId = null
+                if (result.isFailure || binding != AuthNotificationDispatcher.currentBinding(this)) {
+                    stopBatch()
+                    pruneQueue()
+                    if (queue[challenge.id] != null) status("Decision not confirmed. Check the request and try again.")
+                } else if (batch != null) {
+                    advanceBatch()
                 }
             }
-    }
-
-    private fun expireCurrentChallenge(challenge: AuthChallenge) {
-        AuthNotificationDispatcher(this).cancel(challenge.id)
-        expiryTimer?.let(expiryHandler::removeCallbacks)
-        if (currentChallenge?.id == challenge.id) {
-            currentChallenge = null
-            challengeState = null
-            isDeciding = false
-            decidingChallengeId = null
-            status("Request expired")
+        }
+        if (decision == Decision.Deny) {
+            approvalFlow.deny(active, challenge, key, finish)
+        } else {
+            val signal = CancellationSignal()
+            approvalSignal = signal
+            approvalFlow.approve(this, active, challenge, key, signal, canSign = {
+                canApprove() && owner === queue && queue[challenge.id] == challenge &&
+                    binding == AuthNotificationDispatcher.currentBinding(this) &&
+                    !SettledRequestStore.contains(this, challenge.id) &&
+                    DecisionClaimStore.hasActiveClaim(this, challenge.id, binding)
+            }, callback = finish)
         }
     }
 
@@ -868,6 +861,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun loadSharedEnrollmentPayload(payload: String, message: String) {
+        stopBatch()
         enrollmentPayload = payload
         screen = PhoneScreen.Enrollment
         status(message)

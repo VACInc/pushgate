@@ -512,9 +512,9 @@ class UdpResponder:
 
 
 def test_udp_query_skips_foreign_answers_and_times_out() -> None:
-    responder = UdpResponder(lambda qid: [header(qid ^ 1), header(qid, an=1) + b"\x00" + struct.pack("!HHIH", 1, 1, 60, 4) + b"\x0a\x00\x00\x01"])
+    responder = UdpResponder(lambda qid: [header(qid ^ 1), header(qid, an=1) + b"\x00" + struct.pack("!HHIH", 1, 1, 60, 4) + ipaddress.IPv4Address("192.0.2.21").packed])
     try:
-        assert source_names.udp_query(socket.AF_INET, responder.addr, "h.example.test", 1, 2.0) == [ipaddress.IPv4Address("10.0.0.1")]
+        assert source_names.udp_query(socket.AF_INET, responder.addr, "h.example.test", 1, 2.0) == [ipaddress.IPv4Address("192.0.2.21")]
     finally:
         responder.close()
     silent = UdpResponder(lambda qid: [])

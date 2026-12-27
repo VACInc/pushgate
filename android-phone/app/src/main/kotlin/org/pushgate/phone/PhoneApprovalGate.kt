@@ -7,7 +7,12 @@ import android.os.CancellationSignal
 import java.util.concurrent.CancellationException
 
 class PhoneApprovalGate {
-    fun requestApproval(activity: Activity, challenge: AuthChallenge, callback: (Result<Unit>) -> Unit) {
+    fun requestApproval(
+        activity: Activity,
+        challenge: AuthChallenge,
+        cancellation: CancellationSignal,
+        callback: (Result<Unit>) -> Unit
+    ) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
             callback(Result.failure(UnsupportedOperationException("Biometric approval requires Android 9+")))
             return
@@ -39,7 +44,7 @@ class PhoneApprovalGate {
             .build()
 
         prompt.authenticate(
-            CancellationSignal(),
+            cancellation,
             activity.mainExecutor,
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
