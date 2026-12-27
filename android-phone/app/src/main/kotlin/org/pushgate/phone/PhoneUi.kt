@@ -990,7 +990,7 @@ private fun ChallengeCard(
                         text = notificationText(challenge),
                         style = MaterialTheme.typography.titleMedium,
                         minLines = 2,
-                        maxLines = 2,
+                        maxLines = if (challenge.pushText?.startsWith("SSH group ") == true) Int.MAX_VALUE else 2,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.testTag("challenge_headline")
                     )

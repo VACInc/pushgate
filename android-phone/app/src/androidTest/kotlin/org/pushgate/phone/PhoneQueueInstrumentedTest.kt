@@ -12,6 +12,7 @@ import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.lifecycle.Lifecycle
@@ -55,7 +56,9 @@ class PhoneQueueInstrumentedTest {
     @Volatile private var rejectFirst = false
     @Volatile private lateinit var socket: WebSocket
 
-    private fun line(host: String) = "Alex requests SSH from laptop to $host"
+    private fun line(host: String) = if (host == "logs")
+        "SSH group logs · 1h · collector, archive · Check that both log collectors receive and store new events"
+    else "Alex requests SSH from laptop to $host"
     private fun row(host: String, seconds: Long = 180) = JSONObject()
         .put("id", prefix + host).put("system", host).put("username", "Alex")
         .put("pam_service", "SSH").put("push_text", line(host))
@@ -129,6 +132,18 @@ class PhoneQueueInstrumentedTest {
         val shot = instrumentation.uiAutomation.takeScreenshot()
         File(context.filesDir, "$name.png").outputStream().use { shot.compress(Bitmap.CompressFormat.PNG, 100, it) }
         shot.recycle()
+    }
+
+    @Test fun groupReasonIsVisibleBeforeApproving() {
+        rows = listOf("logs")
+        screen {
+            val results = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
+            compose.onNodeWithTag("challenge_headline", useUnmergedTree = true)
+                .performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult) { it(results) }
+            assertFalse(results.single().hasVisualOverflow)
+            assertEquals(line("logs"), results.single().layoutInput.text.text)
+            capture("group")
+        }
     }
 
     @Test fun repeatedTapsStayPutAndEachDecisionIsSigned() = screen {
