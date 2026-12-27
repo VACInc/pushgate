@@ -373,7 +373,7 @@ async fn main() -> anyhow::Result<()> {
     admin::initialize(&g)
         .await
         .map_err(|_| anyhow::anyhow!("role initialization failed"))?;
-    let spec = Bytes::from_static(include_bytes!("../../../server/openapi.json"));
+    let spec = Bytes::from_static(include_bytes!("../openapi.json"));
     let mut app = Router::new()
         .route(
             "/docs",
