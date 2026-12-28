@@ -69,7 +69,8 @@ internal class AuthNotificationDispatcher(private val context: Context) {
      * several paths and the server's push retries; a repeat must not repost it while it is on
      * screen (the bridged watch copy keeps the first post's actions), while this phone's own
      * decision is claimed or in flight, or after it settled (a tap clears the notification
-     * before the server answers, so a late copy would otherwise come back as a second prompt).
+     * before the server answers, so a late copy would otherwise come back as a second prompt),
+     * or after it was posted once and then tapped or swiped away. The app still lists it.
      */
     fun showDelivered(challenge: AuthChallenge) {
         RequestHistoryStore.recordRequest(context, challenge)
@@ -94,7 +95,14 @@ internal class AuthNotificationDispatcher(private val context: Context) {
             )
             return
         }
-        show(challenge, binding)
+        val lifetimeMillis = challenge.remainingLifetimeMillis() ?: 0L
+        // While notifications are off nothing reaches the screen, so the request is not used up.
+        val first = NotifiedRequestStore.postOnce(context, challenge.id, lifetimeMillis) {
+            show(challenge, binding) && manager().areNotificationsEnabled()
+        }
+        if (!first) {
+            DebugLog.log(context, "notify", "Not reposted (request ${challenge.id.take(8)}…): already notified once")
+        }
     }
 
     private fun isShown(binding: NotificationEnrollmentBinding, challengeId: String): Boolean {
@@ -104,17 +112,18 @@ internal class AuthNotificationDispatcher(private val context: Context) {
         }.getOrDefault(false)
     }
 
+    /** False when nothing was posted: the request expired or the enrollment changed. */
     fun show(
         challenge: AuthChallenge,
         expectedBinding: NotificationEnrollmentBinding? = null,
         failureNote: String? = null
-    ) {
+    ): Boolean {
         val remainingLifetimeMillis = challenge.remainingLifetimeMillis() ?: run {
             DebugLog.log(context, "notify", "Not shown (request ${challenge.id.take(8)}…): already expired")
-            return
+            return false
         }
-        val binding = currentBinding(context) ?: return
-        if (expectedBinding != null && expectedBinding != binding) return
+        val binding = currentBinding(context) ?: return false
+        if (expectedBinding != null && expectedBinding != binding) return false
         ensureChannel()
         val text = failureNote?.let { "$it\n${notificationText(challenge)}" } ?: notificationText(challenge)
         // Built once per post; the phone actions and the watch extender share these tokens.
@@ -153,6 +162,7 @@ internal class AuthNotificationDispatcher(private val context: Context) {
                     (failureNote?.let { ", note: $it" } ?: "") + ")"
             )
         }
+        return true
     }
 
     /**
@@ -264,7 +274,7 @@ internal class AuthNotificationDispatcher(private val context: Context) {
         "${binding.signingKeyAlias}:$challengeId"
 
     companion object {
-        const val CHANNEL_ID = "pushgate.auth"
+        const val CHANNEL_ID = "duohome.auth"
         const val ACTION_APPROVE = "org.pushgate.phone.APPROVE"
         const val ACTION_DENY = "org.pushgate.phone.DENY"
         const val ACTION_OPEN = "org.pushgate.phone.OPEN_REQUEST"

@@ -251,6 +251,7 @@ internal object PendingDenialScheduler {
         PendingDenialStore.clear(context)
         DecisionClaimStore.clear(context)
         SettledRequestStore.clear(context)
+        NotifiedRequestStore.clear(context)
         context.getSystemService(JobScheduler::class.java).cancel(JOB_ID)
     }
 

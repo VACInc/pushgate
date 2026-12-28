@@ -17,6 +17,10 @@ The menu button (top left) opens a side menu with exactly three entries:
 - **Settings**: Restart connection, Re-enroll, Clear enrollment (asks for confirmation first, because it unpairs the phone and deletes its approval key), background delivery checks (notification permission and channel, battery optimization, Android background restriction, the last time Android stopped the app), and Debug logging.
 - **History**: requests this phone received, newest first: time, user, host, where the request came from, service, and the result (Approved, Denied, Timed out, Waiting, or decided on another device). History is stored only on the phone (30 days, at most 300 requests) and never shows request or device identifiers.
 
+## One notification per request
+
+A request can reach the phone several times: UnifiedPush, the live connection, the pending list sent whenever the app opens, and a server resend after a failed send. `NotifiedRequestStore` remembers each request ID once it is posted, so later copies stay silent even after the notification was tapped or swiped away. The request stays on Home until it is decided or expires. A failed approval still posts again, and a phone restart starts fresh because it clears every notification.
+
 ## Screenshots
 
 Screenshots and screen recording work on Home, Settings, History and the approval screens; they show nothing secret. Only the enrollment QR scanner sets `FLAG_SECURE`, because its camera preview shows the one-time enrollment code. `ScreenCapturePolicyTest` enforces this.
