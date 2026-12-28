@@ -177,6 +177,11 @@ A transition, its authentication log, the first terminal outcome and event
 share one transaction. A later timeout or revocation preserves that first
 outcome. The history records push attempts, delivery status, WebSocket
 writes, device receipts, duplicates, consumption and refused attempts.
+A login request is sent to each device once. `PUSHGATE_PUSH_RETRY_COUNT` resends
+it only to a device whose send failed, never after an accepted one. While the
+push provider is unreachable (no connection, 502 or 503) resends continue, at
+most 30 seconds apart, until the request is decided or expires. Zero turns
+resends off. The shared ntfy topic also gets each request once.
 `PUSHGATE_AUDIT_RETENTION_DAYS` sets the minimum retention, starting at 365.
 There is no automatic deletion. `PUSHGATE_AUDIT_GRAYLOG_HOST` enables the
 TCP exporter. It uses port 5514 by default and records transport success

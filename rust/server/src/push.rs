@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::HashSet;
 use url::Url;
 type Origin = (String, u16);
 fn origin(s: &str) -> Option<Origin> {
@@ -66,6 +67,16 @@ enum Delivery {
     Accepted,
     Unrouted,
     Failed(&'static str),
+    /// The provider was unreachable, so the phone cannot have the message.
+    Down(&'static str),
+}
+impl Delivery {
+    fn error(&self) -> Option<&'static str> {
+        match self {
+            Self::Failed(code) | Self::Down(code) => Some(code),
+            _ => None,
+        }
+    }
 }
 
 // Store only the release's bounded error category. reqwest errors can carry
@@ -78,17 +89,22 @@ async fn post(req: reqwest::RequestBuilder, retry: bool) -> Delivery {
         match r.send().await {
             Ok(res) if res.status().is_success() => return Delivery::Accepted,
             Ok(res) if !res.status().is_server_error() || !retry || n > 0 => {
-                return Delivery::Failed("HTTPStatusError");
+                return if matches!(res.status().as_u16(), 502 | 503) {
+                    Delivery::Down("HTTPStatusError")
+                } else {
+                    Delivery::Failed("HTTPStatusError")
+                };
             }
             Err(e) if !retry || n > 0 => {
-                return Delivery::Failed(if e.is_timeout() {
-                    if e.is_connect() {
+                if e.is_connect() {
+                    return Delivery::Down(if e.is_timeout() {
                         "ConnectTimeout"
                     } else {
-                        "ReadTimeout"
-                    }
-                } else if e.is_connect() {
-                    "ConnectError"
+                        "ConnectError"
+                    });
+                }
+                return Delivery::Failed(if e.is_timeout() {
+                    "ReadTimeout"
                 } else if e.is_builder() {
                     "InvalidURL"
                 } else {
@@ -185,15 +201,31 @@ async fn wakeup(g: &App, message: String) -> Option<Delivery> {
     Some(post(req.body(message), false).await)
 }
 
-async fn send(g: &App, d: &V, e: V) -> Delivery {
-    let resolved = e["type"] == "auth_decided";
-    let message = (!resolved).then(|| text(&e["data"], "push_text").to_owned());
+/// What one request already reached. A resend skips it, so a real failure is
+/// retried without a second notification where the first one arrived.
+#[derive(Default)]
+struct Reached {
+    devices: HashSet<String>,
+    topic: bool,
+}
+
+async fn send(g: &App, d: &V, e: V, reached: &mut Reached) -> Delivery {
+    let message = text(&e["data"], "push_text").to_owned();
     let result = provider(g, d, e).await;
-    if let Some(message) = message
-        && let Some(wakeup) = wakeup(g, message).await
-        && !matches!(result, Delivery::Failed(_))
-    {
-        return wakeup;
+    if matches!(result, Delivery::Accepted) {
+        reached.devices.insert(text(d, "id").to_owned());
+    }
+    if !reached.topic {
+        match wakeup(g, message).await {
+            None => return result,
+            Some(Delivery::Accepted) => reached.topic = true,
+            Some(failed) if matches!(result, Delivery::Unrouted) => return failed,
+            Some(_) => {}
+        }
+    }
+    if matches!(result, Delivery::Unrouted) {
+        reached.devices.insert(text(d, "id").to_owned());
+        return Delivery::Accepted;
     }
     result
 }
@@ -206,7 +238,7 @@ pub async fn alert(g: &App, targets: &[V], event: &V) {
     }
     results.extend(wakeup(g, text(&event["data"], "push_text").to_owned()).await);
     for result in results {
-        if let Delivery::Failed(code) = result {
+        if let Some(code) = result.error() {
             transport::syslog(
                 "registration_notify_error",
                 json!({"device_id":event["data"]["id"],"error":code}),
@@ -215,7 +247,8 @@ pub async fn alert(g: &App, targets: &[V], event: &V) {
     }
 }
 async fn deliver(g: App, id: String, retries: u64) -> Result<()> {
-    for n in 0..=retries {
+    let mut reached = Reached::default();
+    for n in 0.. {
         let db = g.pool.get().await?;
         let r: V = db
             .query_one("select to_json(r) from auth_requests r where id=$1", &[&id])
@@ -239,11 +272,15 @@ async fn deliver(g: App, id: String, retries: u64) -> Result<()> {
         if n == 0 {
             events::mirror(&g, &r, &events, ttl.num_seconds()).await;
         }
+        let (mut waiting, mut down) = (false, false);
         for (d, e) in events {
             if !pending {
-                if let Delivery::Failed(code) = send(&g, &d, e).await {
+                if let Some(code) = provider(&g, &d, e).await.error() {
                     eprintln!("push delivery failed: {code}");
                 }
+                continue;
+            }
+            if reached.devices.contains(text(&d, "id")) {
                 continue;
             }
             let channel = if text(&d, "push_token").starts_with("https://") {
@@ -263,10 +300,12 @@ async fn deliver(g: App, id: String, retries: u64) -> Result<()> {
                 reason,
             };
             g.delivery(&id, delivery("attempted", None)).await?;
-            let result = match send(&g, &d, e).await {
+            let sent = send(&g, &d, e, &mut reached).await;
+            down |= matches!(sent, Delivery::Down(_));
+            let result = match sent {
                 Delivery::Accepted => delivery("accepted", None),
                 Delivery::Unrouted => delivery("not_sent", Some("no_push_route")),
-                Delivery::Failed(code) => {
+                Delivery::Failed(code) | Delivery::Down(code) => {
                     transport::syslog(
                         "push_error",
                         json!({"auth_request_id":id,"device_id":d["id"],"attempt":n+1,"attempts":retries+1,"error":code}),
@@ -275,11 +314,18 @@ async fn deliver(g: App, id: String, retries: u64) -> Result<()> {
                 }
             };
             g.delivery(&id, result).await?;
+            waiting |= !reached.devices.contains(text(&d, "id"));
         }
-        if !pending || n == retries {
+        // While the provider is unreachable, keep trying until the request is
+        // decided or expires. A count of zero still means no resend at all.
+        if !waiting || retries == 0 || (n >= retries && !down) {
             break;
         }
-        let delay = (ttl.num_seconds() as f64 / (retries + 1 - n) as f64).clamp(0.2, 2.);
+        let delay = if n < retries {
+            (ttl.num_seconds() as f64 / (retries + 1 - n) as f64).clamp(0.2, 2.)
+        } else {
+            2f64.powi((n - retries + 1).min(5) as i32).min(30.)
+        };
         tokio::time::sleep(Duration::from_secs_f64(delay)).await;
     }
     Ok(())
