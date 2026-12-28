@@ -274,7 +274,7 @@ internal class AuthNotificationDispatcher(private val context: Context) {
         "${binding.signingKeyAlias}:$challengeId"
 
     companion object {
-        const val CHANNEL_ID = "duohome.auth"
+        const val CHANNEL_ID = "pushgate.auth"
         const val ACTION_APPROVE = "org.pushgate.phone.APPROVE"
         const val ACTION_DENY = "org.pushgate.phone.DENY"
         const val ACTION_OPEN = "org.pushgate.phone.OPEN_REQUEST"
