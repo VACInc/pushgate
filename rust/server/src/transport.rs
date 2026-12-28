@@ -24,13 +24,14 @@ fn normalize_pg_url(raw: &str) -> String {
 }
 
 fn build_pool(
+    url: &str,
     max_size: usize,
     wait_timeout: Duration,
     connect_timeout: Duration,
     statement_timeout_ms: i64,
     lock_timeout_ms: Option<i64>,
 ) -> anyhow::Result<Pool> {
-    let db = normalize_pg_url(&env("DATABASE_URL", ""));
+    let db = normalize_pg_url(url);
     let mut cfg = db
         .parse::<tokio_postgres::Config>()
         .map_err(|_| anyhow::anyhow!("invalid PostgreSQL settings"))?;
@@ -83,12 +84,16 @@ fn build_pool(
         .max_size(max_size)
         .runtime(deadpool_postgres::Runtime::Tokio1)
         .wait_timeout(Some(wait_timeout))
+        // connect_timeout covers only the TCP connect. A router can accept that and never answer.
+        .create_timeout(Some(wait_timeout))
+        .recycle_timeout(Some(wait_timeout))
         .build()?;
     Ok(pool)
 }
 
 pub async fn database(backup: Option<&std::path::Path>) -> anyhow::Result<Pool> {
     let pool = build_pool(
+        &env("DATABASE_URL", ""),
         16,
         Duration::from_secs(10),
         Duration::from_secs(5),
@@ -177,6 +182,7 @@ fn readyz_sidecar_router(state: Arc<ReadyzSidecar>) -> Router {
 
 pub async fn readyz_sidecar(ip: &str, ready_port: u16, app_port: u16) -> anyhow::Result<()> {
     let pool = build_pool(
+        &env("DATABASE_URL", ""),
         1,
         Duration::from_secs(2),
         Duration::from_secs(2),
@@ -381,6 +387,28 @@ mod tests {
             cfg.get_tcp_user_timeout(),
             Some(&Duration::from_millis(10000))
         );
+    }
+
+    #[tokio::test]
+    async fn a_database_that_accepts_and_never_answers_fails_in_time() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "postgresql://u@{}/d?sslmode=disable",
+            silent.local_addr().unwrap()
+        );
+        let limit = Duration::from_millis(300);
+        let pool = build_pool(&url, 1, limit, limit, 1000, None).unwrap();
+        let hold = tokio::spawn(async move {
+            let mut kept = Vec::new();
+            while let Ok((socket, _)) = silent.accept().await {
+                kept.push(socket);
+            }
+        });
+        for _ in 0..2 {
+            let got = tokio::time::timeout(Duration::from_secs(5), pool.get()).await;
+            assert!(got.expect("the pool waited forever").is_err());
+        }
+        hold.abort();
     }
 
     #[tokio::test]
