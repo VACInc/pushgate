@@ -181,7 +181,7 @@ async fn dispatch(
             }
             v
         } else {
-            consume(g, id, i, false, None).await?
+            consume(g, Some(id), i, false, None).await?
         };
         return Ok((StatusCode::OK, data(v)));
     }
@@ -206,7 +206,25 @@ async fn dispatch(
         return Ok((StatusCode::OK, data(group::revoke(g, i, &p).await?)));
     }
     if path == "/api/v1/auth/ssh/redeem" {
-        let v = consume(g, required(&p, "id")?, i, false, Some(&p)).await?;
+        let v = consume(
+            g,
+            None,
+            i,
+            false,
+            Some((&p, deferred::RedeemKind::Destination)),
+        )
+        .await?;
+        return Ok((StatusCode::OK, data(v)));
+    }
+    if path == "/api/v1/auth/ssh/broker-redeem" {
+        let v = consume(
+            g,
+            None,
+            i,
+            false,
+            Some((&p, deferred::RedeemKind::BrokerConsent)),
+        )
+        .await?;
         return Ok((StatusCode::OK, data(v)));
     }
     if path.ends_with("/session-hint") {
@@ -255,7 +273,10 @@ async fn dispatch(
             .get::<_, V>(0)
         };
         if r["status"] == "approved" {
-            return Ok((StatusCode::OK, data(consume(g, id, i, true, None).await?)));
+            return Ok((
+                StatusCode::OK,
+                data(consume(g, Some(id), i, true, None).await?),
+            ));
         }
         if r["status"] != "pending" || Instant::now() >= limit {
             return Ok((StatusCode::OK, data(external_data(&r))));
@@ -706,18 +727,32 @@ async fn load(tx: &Tx<'_>, id: &str, i: &V) -> Result<V> {
         .get(0);
     Ok(r)
 }
-async fn consume(g: &App, id: &str, i: &V, external: bool, proof: Option<&V>) -> Result<V> {
+async fn consume(
+    g: &App,
+    id: Option<&str>,
+    i: &V,
+    external: bool,
+    proof: Option<(&V, deferred::RedeemKind)>,
+) -> Result<V> {
     let mut db = g.pool.get().await?;
     let mut tx = g.journal(&mut db).await?;
+    let resolved_id = match (id, proof) {
+        (Some(id), _) => id.to_owned(),
+        (None, Some((p, mode))) => deferred::resolve_redeem_id(&tx, p, mode).await?,
+        (None, None) => return Err(missing()),
+    };
+    let id = resolved_id.as_str();
     let (mut r, mut reason) = locked(&tx, id).await?;
-    if let Some(p) = proof {
-        deferred::validate(&tx, i, p, &r).await?;
+    let validated = if let Some((p, mode)) = proof {
+        Some((deferred::validate(&tx, i, p, &r, mode).await?, mode))
     } else if !r["detail"]["ssh"].is_null() || i["id"] != r["integration_id"] {
         return Err(missing());
-    }
+    } else {
+        None
+    };
     let actor = format!("integration:{}", text(i, "client_id"));
     let grouped = group::active(&r);
-    let host = proof.map(|p| text(p, "system")).unwrap_or_default();
+    let host = proof.map(|(p, _)| text(p, "system")).unwrap_or_default();
     if !r["consumed_at"].is_null()
         || (grouped
             && r["detail"]["ssh"]["spent"]
@@ -730,7 +765,11 @@ async fn consume(g: &App, id: &str, i: &V, external: bool, proof: Option<&V>) ->
         if reason.is_none()
             && let Some(d) = r["approved_by_device_id"].as_str()
         {
-            reason = match tx.query_opt(LIVE_DEVICE, &[&d, &approver(&r)]).await? {
+            let device_sql = match validated {
+                Some((_, deferred::RedeemKind::BrokerConsent)) => LIVE_PHONE_DEVICE,
+                _ => LIVE_DEVICE,
+            };
+            reason = match tx.query_opt(device_sql, &[&d, &approver(&r)]).await? {
                 None => Some("device_revoked"),
                 Some(row) => match row.get::<_, Option<DateTime<Utc>>>(0) {
                     Some(enrolled)
@@ -808,13 +847,60 @@ async fn consume(g: &App, id: &str, i: &V, external: bool, proof: Option<&V>) ->
             )
             .await?;
             tx.commit().await?;
-            return Ok(if proof.is_some() {
-                json!({"id":id,"allowed":true,"consumed":true,"status":"approved","consumed_at":now.to_rfc3339(),
-                    "generation":r["detail"]["ssh"]["generation"],"expires":date(&r["decided_at"])?.timestamp()+43200})
-            } else if external {
-                external_data(&r)
-            } else {
-                json!({"id":id,"allowed":true,"consumed":true,"status":"approved","consumed_at":now.to_rfc3339()})
+            return Ok(match validated {
+                Some((deferred::ValidatedRedeem::Destination { expires }, _)) => json!({
+                    "id": id,
+                    "allowed": true,
+                    "consumed": true,
+                    "status": "approved",
+                    "consumed_at": now.to_rfc3339(),
+                    "generation": r["detail"]["ssh"]["generation"],
+                    "expires": expires
+                }),
+                Some((
+                    deferred::ValidatedRedeem::Akc {
+                        ephemeral_pubkey,
+                        key_fp,
+                        expires,
+                    },
+                    _,
+                )) => json!({
+                    "id": id,
+                    "allowed": true,
+                    "consumed": true,
+                    "status": "approved",
+                    "consumed_at": now.to_rfc3339(),
+                    "generation": r["detail"]["ssh"]["generation"],
+                    "expires": expires,
+                    "key_fp": key_fp,
+                    "ephemeral_pubkey": ephemeral_pubkey
+                }),
+                Some((
+                    deferred::ValidatedRedeem::BrokerConsent {
+                        login_user,
+                        system,
+                        expires,
+                    },
+                    _,
+                )) => json!({
+                    "id": id,
+                    "allowed": true,
+                    "consumed": true,
+                    "status": "approved",
+                    "consumed_at": now.to_rfc3339(),
+                    "generation": r["detail"]["ssh"]["generation"],
+                    "expires": expires,
+                    "login_user": login_user,
+                    "system": system
+                }),
+                None if external => external_data(&r),
+                None => json!({
+                    "id": id,
+                    "allowed": true,
+                    "consumed": true,
+                    "status": "approved",
+                    "consumed_at": now.to_rfc3339()
+                }),
             });
         }
     }
@@ -909,6 +995,10 @@ const LOCK_USERS: &str = "
 
 const LIVE_DEVICE: &str = "
     select enrolled_at from devices where id=$1 and user_id=$2 and not revoked and public_key is not null
+    for update";
+
+const LIVE_PHONE_DEVICE: &str = "
+    select enrolled_at from devices where id=$1 and user_id=$2 and kind='phone' and not revoked and public_key is not null
     for update";
 
 const REVOKE: &str = "

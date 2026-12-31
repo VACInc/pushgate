@@ -226,6 +226,9 @@ async fn decide(g: &App, id: String, p: &V, did: &str, choice: &str, bio: bool) 
     if d["user_id"] != auth::approver(&r) {
         return Err(err(403, "device_rejected"));
     }
+    if r["detail"]["ssh"]["kind"] == "broker_consent" && d["kind"] != "phone" {
+        return Err(err(403, "device_rejected").msg("phone device required"));
+    }
     verify(&d, signature, &signed)?;
     if let Some(reason) = locked {
         return Err(err(
@@ -386,7 +389,10 @@ async fn reconcile(g: &App, d: &V, socket: &mut WebSocket) -> Result<()> {
                 return Ok(());
             };
             let rows = db
-                .query(PENDING_PAGE, &[&text(d, "user_id"), &ids, &cursor])
+                .query(
+                    PENDING_PAGE,
+                    &[&text(d, "user_id"), &ids, &cursor, &(d["kind"] == "phone")],
+                )
                 .await?;
             drop(db);
             let mut page = vec![];
@@ -461,6 +467,7 @@ const MATERIALIZE: &str = "
     select to_json(r),d.require_biometric from auth_requests r join devices d
     on d.user_id=coalesce(r.approver_user_id,r.user_id)
     where r.id=$1 and d.user_id=$2 and d.id=$3
+    and (d.kind='phone' or coalesce(r.detail->'ssh'->>'kind', '')<>'broker_consent')
     and (r.status<>'pending' or ($4 and r.expires_at>clock_timestamp()))";
 
 const REMEMBER_NONCE: &str = "
@@ -478,5 +485,6 @@ const CURRENT_DEVICE: &str = "
 
 const PENDING_PAGE: &str = "
     select to_json(r) from auth_requests r where coalesce(approver_user_id, user_id)=$1 and
+    ($4 or coalesce(r.detail->'ssh'->>'kind', '')<>'broker_consent') and
     ((status='pending' and expires_at>clock_timestamp()) or (status<>'pending' and
     id=any($2::text[]))) and id>$3 order by id limit 100";

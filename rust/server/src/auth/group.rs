@@ -8,8 +8,8 @@ pub(super) fn active(r: &V) -> bool {
 }
 
 fn policy_hosts(name: &str, seconds: &V) -> Result<Vec<String>> {
-    let cfg: V = serde_json::from_str(&env("SSH_APPROVALS", "{}")).map_err(|_| refuse())?;
-    let policy = &cfg["groups"][name];
+    let ssh_policy = deferred::SshPolicy::load()?;
+    let policy = &ssh_policy.groups[name];
     let hosts: Vec<String> =
         serde_json::from_value(policy["hosts"].clone()).map_err(|_| refuse())?;
     let max = policy["max_hours"]
@@ -25,7 +25,12 @@ fn policy_hosts(name: &str, seconds: &V) -> Result<Vec<String>> {
     if !valid(name)
         || hosts.is_empty()
         || hosts.len() > 16
-        || hosts.iter().any(|s| !valid(s))
+        || hosts.iter().any(|s| {
+            !valid(s)
+                || !ssh_policy.targets.contains_key(s)
+                || ssh_policy.broker_consent_hosts.contains(s)
+                || ssh_policy.akc_targets.contains_key(s)
+        })
         || ttl == 0
         || ttl % 3600 != 0
         || ttl > max * 3600

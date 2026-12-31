@@ -259,7 +259,20 @@ async fn deliver(g: App, id: String, retries: u64) -> Result<()> {
         if (!pending && n > 0) || (pending && ttl.num_milliseconds() <= 0) {
             break;
         }
-        let devices=db.query("select to_json(d) from devices d where user_id=$1 and not revoked and public_key is not null",&[&auth::approver(&r)]).await?;
+        let phone_only = r["detail"]["ssh"]["kind"] == "broker_consent";
+        let devices = if phone_only {
+            db.query(
+                "select to_json(d) from devices d where user_id=$1 and kind='phone' and not revoked and public_key is not null",
+                &[&auth::approver(&r)],
+            )
+            .await?
+        } else {
+            db.query(
+                "select to_json(d) from devices d where user_id=$1 and not revoked and public_key is not null",
+                &[&auth::approver(&r)],
+            )
+            .await?
+        };
         drop(db);
         let events = devices
             .into_iter()

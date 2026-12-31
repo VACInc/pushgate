@@ -260,6 +260,8 @@ CREATE INDEX IF NOT EXISTS ix_auth_requests_user_id ON auth_requests (user_id);
 
 CREATE INDEX IF NOT EXISTS ix_auth_requests_username ON auth_requests (username);
 
+CREATE UNIQUE INDEX IF NOT EXISTS ix_auth_requests_ssh_key_fp ON auth_requests ((detail->'ssh'->>'key_fp')) WHERE (detail->'ssh'->>'key_fp') IS NOT NULL;
+
 CREATE INDEX IF NOT EXISTS ix_backup_codes_user_id ON backup_codes (user_id);
 
 CREATE INDEX IF NOT EXISTS ix_devices_user_id ON devices (user_id);
